@@ -41,8 +41,8 @@ least to compress and 8% to decompress.
 How: a shared cloud VM, Intel Xeon (Sapphire Rapids), one core, gcc 16, `-O2 -march=x86-64-v3 -mtune=skylake`, and
 for the others the flags that are best for them. All are in one process and take turns every 64 pages in random order,
 and the time of a page is its fastest pass. Runs in which the clock of the
-machine was much lower were repeated. Nothing is measured on other
-CPUs, on phones or in a kernel. The pages are not in the repository, as memory dumps can hold private data. Try it on
+machine was much lower were repeated. For other CPUs see
+below; nothing is measured on phones or in a kernel. The pages are not in the repository, as memory dumps can hold private data. Try it on
 your own:
 
 ```sh
@@ -53,6 +53,32 @@ build/bench pages.bin
 The tables are trained on memory of Python, Node, Java, Ruby, Perl and other programs. Of the sets above, only the
 Java, Ruby, Perl one was used for that, so its numbers say less. The variants that were tried on the way were compared
 on all of the sets.
+
+### Other CPUs
+
+The change from seqlz level 2, its faster one of `-O2` and `-O3`, on
+[GitHub's build machines](https://github.com/geoticraft-cyber/tandem/actions/runs/51622901573). These are other pages:
+memory of Python, Node and Perl, C headers and programs of those machines. Each is one run on a machine that others use too.
+
+| CPU | gcc | Bytes | Compress | Decompress |
+|---|---|---|---|---|
+| AMD EPYC 7763 (Zen 3) | 11 | -8.3% | -11.7% | -15.4% |
+| AMD EPYC 7763 (Zen 3) | 13 | -8.5% | -16.0% | -4.9% |
+| AMD EPYC 9V74 (Zen 4) | 11 | -8.4% | -13.3% | -23.0% |
+| AMD EPYC 9V74 (Zen 4) | 13 | -8.4% | -13.1% | -12.2% |
+| AMD EPYC 9V45 (Zen 5) | 11 | -7.8% | -8.3% | -32.0% |
+| AMD EPYC 9V45 (Zen 5) | 13 | -8.4% | -14.5% | -22.0% |
+| Intel Xeon 8370C (Ice Lake) | 11 | -8.3% | -12.0% | -26.5% |
+| Intel Xeon 6975P-C (Granite Rapids) | 13 | -8.4% | -11.6% | -20.0% |
+
+These are the means of the 5 sets. The Perl one is the worst: on Zen 3 and Zen 4 with gcc 13 it takes 11.8% and 3.2% longer
+to decompress.
+
+For Skylake clients such as the i5-6300U there is only an **estimate**, not a measurement: about 4% less time to compress
+and 27% less to decompress, on the 11 sets from above, 8 pages of each. To compress, 4 of them take 1% to 9% longer, and to
+decompress, one takes 4% longer. The instructions that qemu ran for a CPU of that kind went through the Skylake model of
+llvm-mca, with 16 cycles for each branch that a simple predictor gets wrong. It has no caches and no waits for stores. For
+the CPU of the benchmark above, the same way says 10% and 32%, where 8.5% and 30.5% were measured.
 
 ## Use
 
@@ -70,7 +96,7 @@ The scratch memory is 20.2 KiB to compress and 6.2 KiB to decompress, so it fits
 with AVX2, and does not compile for others.
 
 For one CPU only, e.g. the Skylake ones, whose microcode makes some jumps slow, this may be a bit faster. It writes the
-same blocks, but is not measured on such a CPU:
+same blocks, but was only run in an emulator of such a CPU, which says nothing about its speed:
 
 ```sh
 make ARCH="-march=skylake -Wa,-mbranches-within-32B-boundaries"
