@@ -116,5 +116,5 @@ change at the worst times. `build/roundtrip` and `build/fuzz` also take files of
 [GPL-2.0-only](LICENSE-GPL-2.0) or [MIT](LICENSE-MIT), whichever you prefer: the first is the license of the Linux
 kernel, and with the second it can be part of about everything else.
 
-The lead developer is the owner of this repository. Claude Opus 5.6, an AI model by Anthropic, is co-developer and wrote
+The lead developer is geoticraft-cyber. Claude Opus 5.6, an AI model by Anthropic, is co-developer and wrote
 much of the code.
