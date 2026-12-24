@@ -185,6 +185,7 @@ int main(int argc, char** argv) {
         }
         fclose(f);
     }
+    if (tok.empty()) { fprintf(stderr, "no pages\n"); return 1; }
     auto T = cluster(tok, TD_TOKEN_SETS, TD_TOKENS, true, token_lengths);
     auto L = cluster(lit, TD_LIT_RAW, 256, false, [](const Vec& w) { return lengths(w, TD_LIT_BITS); });
 

@@ -384,51 +384,83 @@ TD_INLINE void copy_short(uint8_t *d, const uint8_t *m, unsigned int ml,
 
 /* what to add to an offset below 8 for a multiple of it that is at least 8 */
 static const uint8_t more[8] = { 0, 7, 6, 6, 4, 5, 6, 7 };
+/* and what repeats so many bytes, the lowest ones of a product, up to 8 */
+static const uint64_t repeat[8] = {
+	0, 0x0101010101010101, 0x0001000100010001, 0x0001000001000001,
+	0x0000000100000001, 0x0000010000000001, 0x0001000000000001,
+	0x0100000000000001,
+};
 
 typedef uint8_t copy32_t __attribute__((vector_size(32), aligned(1), may_alias));
 typedef uint64_t fill64_t
 	__attribute__((vector_size(32), aligned(1), may_alias));
 
-/*
- * A match of any length and offset; up to 40 bytes past it are written where
- * they are in the page.
- */
-static TD_NOINLINE void copy_match(uint8_t *d, const uint8_t *end,
-				   unsigned int ml, unsigned int off)
+/* the 8 bytes after d of a match with an offset below 8; reads as far */
+TD_INLINE uint64_t repeated(const uint8_t *d, unsigned int off)
 {
-	const uint8_t *stop = d + ml, *m;
-	unsigned int i;
+	return (td_load64(d - off) & ((1ULL << 8U * off) - 1U)) * repeat[off];
+}
 
-	if (td_unlikely((size_t)(end - stop) < 40U)) {
-		for (; d < stop; d++)
-			*d = d[-(long)off];
+/*
+ * A match of any length and offset. Up to 64 bytes from its start and 32 past
+ * its end are written.
+ */
+static TD_NOINLINE void copy_match(uint8_t *d, unsigned int ml,
+				   unsigned int off)
+{
+	const uint8_t *stop = d + ml, *m = d - off;
+
+	if (off >= 32U) {
+		/* most are not longer than this */
+		*(copy32_t *)d = *(const copy32_t *)m;
+		*(copy32_t *)(d + 32) = *(const copy32_t *)(m + 32);
+		for (d += 64, m += 64; td_unlikely(d < stop); d += 32, m += 32)
+			*(copy32_t *)d = *(const copy32_t *)m;
 		return;
 	}
 	if (off < 8U) {
-		for (i = 0; i < 8U; i++)
-			d[i] = d[(long)i - (long)off];
+		uint64_t v = repeated(d, off);
+
 		if (!(off & (off - 1U))) {
 			/* the same 8 bytes again and again */
-			uint64_t v = td_load64(d);
+			fill64_t fill = { v, v, v, v };
 
-			for (; d < stop; d += 32)
-				*(fill64_t *)d = (fill64_t){ v, v, v, v };
+			*(fill64_t *)d = fill;
+			for (d += 32; d < stop; d += 32)
+				*(fill64_t *)d = fill;
 			return;
 		}
+		td_store64(d, v);
 		d += 8;
-		off += more[off];
-	}
-	m = d - off;
-	if (off >= 32U) {
-		for (; d < stop; d += 32, m += 32)
-			*(copy32_t *)d = *(const copy32_t *)m;
-		return;
+		m = d - off - more[off];
 	}
 	for (; d < stop; d += 32, m += 32)
 		copy32(d, m);
 }
 
-/* up to here in the page, 32 bytes from the start of a match fit after its end */
+/* the same, but nothing past the end of the match is written: it may be the end
+ * of the page */
+static TD_NOINLINE void copy_exact(uint8_t *d, unsigned int ml,
+				   unsigned int off)
+{
+	if (ml >= 64U) {
+		copy_match(d, ml - 40U, off);
+		d += ml - 40U;
+		ml = 40;
+	}
+	if (off < 8U && ml >= 8U) {
+		td_store64(d, repeated(d, off));
+		d += 8;
+		ml -= 8U;
+		off += more[off];
+	}
+	for (; ml >= 8U; ml -= 8U, d += 8)
+		td_store64(d, td_load64(d - off));
+	for (; ml; ml--, d++)
+		*d = d[-(long)off];
+}
+
+/* a sequence that ends up to here can write 32 bytes past its end */
 #define SAFE (TD_PAGE - 32U)
 
 /* where the copies are: the page, the literals, and the last offset */
@@ -446,7 +478,7 @@ TD_INLINE void copy_seqs(struct work *restrict w, struct copy *c,
 	unsigned int last = c->last, n_fast, i;
 	uint8_t *op = c->op;
 
-	/* the last sequences, which end where the short copies do not fit */
+	/* the last sequences, which end where the fast copies do not fit */
 	for (i = n; i && at > SAFE; i--)
 		at -= (w->entry[i - 1U] & 0xffffU) + (w->entry[i - 1U] >> 16);
 	n_fast = i;
@@ -461,9 +493,14 @@ TD_INLINE void copy_seqs(struct work *restrict w, struct copy *c,
 		op = d + ml;
 		/* 32 literals or bytes of match, or more */
 		if (td_unlikely(len & 0xffe0ffe0U || last < 8U)) {
-			if (ll > 32U)
+			if (td_likely((size_t)(end - d) >= 64U)) {
+				/* there are never more than 64 */
+				memcpy(d - ll + 32, lit + 32, 32);
+				copy_match(d, ml, last);
+			} else {
 				memcpy(d - ll, lit, ll);
-			copy_match(d, end, ml, last);
+				copy_exact(d, ml, last);
+			}
 		} else {
 			copy_short(d, d - last, ml, w->none);
 		}
@@ -475,7 +512,7 @@ TD_INLINE void copy_seqs(struct work *restrict w, struct copy *c,
 
 		last = off ? off : last;
 		memcpy(op, lit, ll);
-		copy_match(op + ll, end, ml, last);
+		copy_exact(op + ll, ml, last);
 		lit += ll;
 		op += ll + ml;
 	}

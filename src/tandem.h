@@ -7,6 +7,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #define TANDEM_PAGE_SIZE 4096
 /* no block is larger; a page that would be is not compressible */
 #define TANDEM_BOUND 4096
@@ -26,5 +30,9 @@ size_t tandem_compress(void *mem, const void *src, void *dst, size_t cap);
  * what is in dst after -1 is not defined.
  */
 int tandem_decompress(void *mem, const void *src, size_t size, void *dst);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

@@ -114,7 +114,9 @@ TD_INLINE unsigned int choose_lit_set(const uint8_t *lits, unsigned int n,
 	best = smallest(best, sums + 16, 1, 2);
 	best = smallest(best, sums + 24, 17, 2);
 	*set = best & 255U;
-	return (best >> 8) * (step / 4U);
+	best >>= 8;
+	/* i literals were gone through, and of 8 of them 4 counted */
+	return step == 4U ? best : 2U * best * n / i;
 }
 
 typedef uint64_t v4u64 __attribute__((vector_size(32)));
