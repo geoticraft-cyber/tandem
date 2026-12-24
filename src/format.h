@@ -2,8 +2,8 @@
  * The tandem block format, shared by the compressor, the decompressor and the
  * table trainer. docs/format.md describes it in words.
  *
- *   header    u32: literals (12 bits), sequences (10), large differences (1),
- *             token table (4), literal table (5), TD_LIT_RAW if there is none
+ *   header    u32: literals (12 bits), sequences (10), token table (5),
+ *             literal table (5), TD_LIT_RAW if there is none
  *   sizes     only what is not as expected, see below
  *   sequences 2 pairs of streams
  *   literals  4 pairs of streams, or as they are
@@ -13,12 +13,13 @@
  * number i of the literals in stream i % 8. The literals that no sequence takes
  * are the end of the page.
  *
- * The sizes are numbers of 1 byte, or of 3 if they do not fit: -128 and then 2
- * bytes. If the literals are coded, the first is their size less td_expected().
+ * The sizes are numbers of 1 byte, or of 3 if they do not fit in -126 to 127:
+ * -128 and then 2 bytes. If the literals are coded, the first is their size less td_expected().
  * The sequences have the rest of the block. Then there is the size of the first
  * pair of sequence streams less half of all, and for coded literals, those of
  * the first 3 of the 4 pairs less a quarter of all. These 4 are half a byte
- * each, plus 8, if the header does not say that they are large.
+ * each, plus 8. If one does not fit that, all of them are numbers, and a byte of
+ * TD_LARGE is in front of the first size.
  */
 #ifndef TANDEM_FORMAT_H
 #define TANDEM_FORMAT_H
@@ -51,7 +52,7 @@
 #define TD_TOKENS (TD_LL_ROWS * TD_ML_ROWS * TD_CLASSES)
 #define TD_TOKEN_RAW_BITS 11U /* a token without a code, behind the escape */
 #define TD_TOKEN_BITS 10U
-#define TD_TOKEN_SETS 16U
+#define TD_TOKEN_SETS 32U
 /* so that two sequences fit the 56 bits that a stream has at least */
 #define TD_FAST_BITS 28U
 
@@ -69,6 +70,7 @@
 #define TD_WORDS (TD_PAGE / 8U)
 #define TD_MAX_STRIDE 8U
 #define TD_DIFF_HEAD 3U
+#define TD_LARGE 0x81U
 #define TD_CODED_MIN 64U /* fewer literals are always raw */
 
 /*
@@ -102,8 +104,8 @@ extern const struct td_tables td_tables;
 #define td_likely(x) __builtin_expect(!!(x), 1)
 #define td_unlikely(x) __builtin_expect(!!(x), 0)
 
-#if __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
-#error "tandem is written for little endian CPUs"
+#if !defined(__x86_64__) || !defined(__AVX2__)
+#error "tandem needs a 64 bit x86 CPU with AVX2, e.g. -march=x86-64-v3"
 #endif
 
 /* the bytes that n literals of a table will take, about */
@@ -171,7 +173,6 @@ TD_INLINE uint32_t td_entry(unsigned int token, unsigned int code)
 /* table[i] for each element of i, which are below 16 */
 TD_INLINE td_v8 td_lookup(const uint8_t *table, td_v8 i)
 {
-#ifdef __AVX2__
 	typedef long long v2 __attribute__((vector_size(16)));
 	typedef char v32 __attribute__((vector_size(32)));
 	v2 t;
@@ -181,13 +182,6 @@ TD_INLINE td_v8 td_lookup(const uint8_t *table, td_v8 i)
 	return (td_v8)__builtin_ia32_pshufb256(
 		       (v32)__builtin_ia32_vbroadcastsi256(t), (v32)i) &
 	       255U;
-#else
-	unsigned int k;
-
-	for (k = 0; k < 8U; k++)
-		i[k] = table[i[k] & 15U];
-	return i;
-#endif
 }
 
 /* the number of the highest bit; 1 for 0 */

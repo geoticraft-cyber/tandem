@@ -18,6 +18,8 @@ int main(int argc, char **argv)
 	void *cm = aligned_alloc(64, TANDEM_COMPRESS_MEM);
 	void *dm = aligned_alloc(64, TANDEM_DECOMPRESS_MEM);
 
+	if (!cm || !dm)
+		return 1;
 	for (int a = argc > 1; a < argc; a++) {
 		const char *name = a ? argv[a] : "made";
 		FILE *f = a ? fopen(name, "rb") : NULL;
@@ -52,6 +54,12 @@ int main(int argc, char **argv)
 					       name, k, r, i, n, *(unsigned *)exact);
 					return 1;
 				}
+				/* other bytes in the memory before: none may get into a block */
+				memset(cm, 0xaa, TANDEM_COMPRESS_MEM);
+				memset(b, 0xaa, 4096);
+				if (tandem_compress(cm, page, b, 4096) != n || memcmp(b, exact, n))
+					return printf("the block depends on what was in memory\n"), 1;
+				memset(cm, 0x55, TANDEM_COMPRESS_MEM);
 				if (tandem_compress(cm, page, exact, n) != n || (n > 1 && tandem_compress(cm, page, exact, n - 1)))
 					return printf("wrong capacity\n"), 1;
 				for (size_t i = 0; i < n; i++)

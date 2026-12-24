@@ -1,6 +1,6 @@
 CC ?= gcc
 CXX ?= g++
-# every x86 CPU with AVX2; for others, e.g.: make ARCH=
+# every x86 CPU with AVX2, which is needed
 ARCH = -march=x86-64-v3 -mtune=skylake
 CFLAGS = -O2 $(ARCH) -Wall -Wextra -Wno-psabi
 SAN = -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all
@@ -27,9 +27,9 @@ build/train: tools/train.cpp $(DEP)
 build/roundtrip: test/roundtrip.c test/pages.h build/libtandem.a
 	$(CC) $(CFLAGS) test/roundtrip.c build/libtandem.a -o $@
 
-build/roundtrip-plain: test/roundtrip.c test/pages.h $(DEP)
+build/roundtrip-avx2: test/roundtrip.c test/pages.h $(DEP)
 	@mkdir -p build
-	$(CC) -O2 -Wall -Wextra -Wno-psabi test/roundtrip.c $(SRC) -o $@
+	$(CC) -O3 -mavx2 -Wall -Wextra -Wno-psabi test/roundtrip.c $(SRC) -o $@
 
 build/roundtrip-san: test/roundtrip.c test/pages.h $(DEP)
 	@mkdir -p build
@@ -39,15 +39,21 @@ build/fuzz: test/fuzz.c test/pages.h $(DEP)
 	@mkdir -p build
 	$(CC) $(CFLAGS) $(SAN) test/fuzz.c $(SRC) -o $@
 
-# round trips, the same blocks with and without AVX2, and damaged blocks
-test: build/roundtrip build/roundtrip-plain build/roundtrip-san build/fuzz
+build/race: test/race.c test/pages.h $(DEP)
+	@mkdir -p build
+	$(CC) $(CFLAGS) $(SAN) -pthread test/race.c $(SRC) -o $@
+
+# round trips, the same blocks from other compiler flags, damaged blocks,
+# and pages and blocks that change meanwhile
+test: build/roundtrip build/roundtrip-avx2 build/roundtrip-san build/fuzz build/race
 	build/roundtrip > build/a
-	build/roundtrip-plain > build/b
+	build/roundtrip-avx2 > build/b
 	build/roundtrip-san > build/c
 	cmp build/a build/b
 	cmp build/a build/c
 	cat build/a
 	build/fuzz 1 10
+	build/race 5
 
 clean:
 	rm -rf build

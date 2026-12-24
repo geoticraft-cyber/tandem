@@ -1,7 +1,8 @@
 /*
  * fuzz SEED SECONDS [FILE...]: decompresses damaged blocks, of pages of the
- * files or of pages that it makes, in buffers of exact size. Build it with
- * -fsanitize=address,undefined.
+ * files or of pages that it makes, in buffers of exact size. Each twice, with
+ * other bytes in the memory before: none of them may get into a page. Build it
+ * with -fsanitize=address,undefined.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,6 +21,8 @@ int main(int argc, char **argv)
 	uint64_t seed;
 	time_t end;
 
+	if (!cm || !dm)
+		return 1;
 	if (argc < 3)
 		return 2;
 	seed = strtoull(argv[1], NULL, 10) * 0x9e3779b97f4a7c15ULL + 1;
@@ -51,7 +54,7 @@ int main(int argc, char **argv)
 		if (!n)
 			continue;
 		for (int k = 0; k < 400; k++) {
-			unsigned char *in, *out = malloc(TANDEM_PAGE_SIZE);
+			unsigned char *in, *out = malloc(TANDEM_PAGE_SIZE), *again = malloc(TANDEM_PAGE_SIZE);
 			size_t size = n;
 			int r;
 
@@ -97,7 +100,13 @@ int main(int argc, char **argv)
 					in[rnd(4)] ^= (unsigned char)(1U << rnd(8));
 				break;
 			}
+			memset(dm, 0x55, TANDEM_DECOMPRESS_MEM);
+			memset(out, 0x55, TANDEM_PAGE_SIZE);
 			r = tandem_decompress(dm, in, size, out);
+			memset(dm, 0xaa, TANDEM_DECOMPRESS_MEM);
+			memset(again, 0xaa, TANDEM_PAGE_SIZE);
+			if (tandem_decompress(dm, in, size, again) != r || (!r && memcmp(out, again, TANDEM_PAGE_SIZE)))
+				return printf("the result depends on what was in memory\n"), 1;
 			if (r != 0 && r != -1)
 				return printf("returned %d\n", r), 1;
 			if (r)
@@ -106,6 +115,7 @@ int main(int argc, char **argv)
 				valid++;
 			free(in);
 			free(out);
+			free(again);
 		}
 		memcpy(other, block, n);
 		other_size = n;

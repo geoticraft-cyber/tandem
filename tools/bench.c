@@ -27,6 +27,8 @@ int main(int argc, char **argv)
 	void *cm = aligned_alloc(64, TANDEM_COMPRESS_MEM);
 	void *dm = aligned_alloc(64, TANDEM_DECOMPRESS_MEM);
 
+	if (!cm || !dm)
+		return 1;
 	printf("%-28s %8s %8s %10s %10s\n", "", "pages", "bytes", "comp us", "dec us");
 	for (int a = 1; a < argc; a++) {
 		FILE *f = fopen(argv[a], "rb");

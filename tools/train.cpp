@@ -10,6 +10,17 @@
 #include <vector>
 #include "../src/match.h"
 
+// bits that a token costs more than its code: the time of the slow way
+static unsigned over(unsigned token, unsigned code) {
+    const unsigned slow = 4;
+    static const std::vector<uint8_t> raw = [] {
+        std::vector<uint8_t> r(TD_TOKENS);
+        for (unsigned i = 0; i < TD_TOKENS; ++i) r[i] = td_entry(i, 0) & 63;
+        return r;
+    }();
+    return !code || raw[token] + code > TD_FAST_BITS ? slow : 0;
+}
+
 using Vec = std::vector<double>;
 using Item = std::vector<std::pair<uint16_t, uint16_t>>; // symbol, count
 
@@ -73,7 +84,7 @@ static std::vector<uint8_t> token_lengths(const Vec& w) {
         if (used > (1U << TD_TOKEN_BITS)) continue;
         auto l = lengths(v, TD_TOKEN_BITS);
         double cost = 0;
-        for (unsigned i = 0; i < TD_TOKENS; ++i) cost += w[i] * (l[i] ? l[i] : l[TD_TOKENS] + TD_TOKEN_RAW_BITS);
+        for (unsigned i = 0; i < TD_TOKENS; ++i) cost += w[i] * ((l[i] ? l[i] : l[TD_TOKENS] + TD_TOKEN_RAW_BITS) + over(i, l[i]));
         if (cost < best_cost) best_cost = cost, best = l;
     }
     return best;
@@ -90,7 +101,7 @@ static std::vector<std::vector<uint8_t>> cluster(const std::vector<Item>& pages,
     for (auto& p : pages) for (auto& x : p) all[x.first] += x.second, sum += x.second;
     auto cost = [&](const Item& p, const std::vector<uint8_t>& code) {
         double c = 0;
-        for (auto& x : p) { unsigned l = code[x.first]; c += x.second * (l ? l : code[symbols] + TD_TOKEN_RAW_BITS); }
+        for (auto& x : p) { unsigned l = code[x.first]; c += x.second * ((l ? l : code[symbols] + TD_TOKEN_RAW_BITS) + (tokens ? over(x.first, l) : 0)); }
         return c;
     };
     auto codes_of = [&](std::vector<Vec>& w) {
@@ -165,11 +176,11 @@ int main(int argc, char** argv) {
     for (int a = 2; a < argc; ++a) {
         FILE* f = fopen(argv[a], "rb");
         if (!f) { perror(argv[a]); return 1; }
-        static uint8_t page[TD_PAGE], lits[TD_LIT_ROOM];
+        static uint8_t page[TD_PAGE], diff[TD_PAGE], lits[TD_LIT_ROOM];
         static uint16_t table[1 << TD_HASH_BITS];
         static struct td_seqs seqs;
         while (fread(page, TD_PAGE, 1, f) == 1) {
-            unsigned nl, n = td_match(table, page, &seqs, lits, &nl);
+            unsigned nl, n = td_match(table, td_differences(page, diff) ? diff : page, &seqs, lits, &nl);
             std::vector<uint16_t> t(TD_TOKENS), l(256);
             for (unsigned i = 0; i < n; ++i) {
                 td_v8 ll = {seqs.len[i].ll}, ml = {seqs.len[i].ml}, off = {seqs.off[i]}, token, raw;
@@ -196,7 +207,7 @@ int main(int argc, char** argv) {
         for (unsigned i = 0; i <= TD_TOKENS; ++i) {
             unsigned l = T[s][i];
             t.token_enc[s][i] = uint16_t(l ? c[i] << 5 | l : 0);
-            if (i < TD_TOKENS) t.token_cost[i][s] = uint8_t(l ? l : T[s][TD_TOKENS] + TD_TOKEN_RAW_BITS);
+            if (i < TD_TOKENS) t.token_cost[i][s] = uint8_t((l ? l : T[s][TD_TOKENS] + TD_TOKEN_RAW_BITS) + over(i, l));
             if (!l) continue;
             uint32_t e = i << 10 | l << 6;
             if (i < TD_TOKENS && (td_entry(i, l) & 63) <= TD_FAST_BITS) e = td_entry(i, l);

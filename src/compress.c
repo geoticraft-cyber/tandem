@@ -43,7 +43,6 @@ typedef uint16_t v16u16u
 	__attribute__((vector_size(32), aligned(2), may_alias));
 typedef uint32_t td_v8u
 	__attribute__((vector_size(32), aligned(4), may_alias));
-typedef uint8_t v16u8 __attribute__((vector_size(16), aligned(1), may_alias));
 typedef uint16_t v8u16 __attribute__((vector_size(16), aligned(2), may_alias));
 
 /* the smaller of best and the 8 sums at p, << 8 | its number: first + i * step */
@@ -51,7 +50,6 @@ TD_INLINE unsigned int smallest(unsigned int best, const uint16_t *p,
 				unsigned int first, unsigned int step)
 {
 	unsigned int x;
-#ifdef __SSE4_1__
 	typedef short v8 __attribute__((vector_size(16)));
 	typedef uint32_t v4 __attribute__((vector_size(16)));
 	v8 v;
@@ -61,15 +59,47 @@ TD_INLINE unsigned int smallest(unsigned int best, const uint16_t *p,
 	x = ((v4)__builtin_ia32_phminposuw128(v))[0];
 	x = (x & 65535U) << 8 | (first + (x >> 16) * step);
 	best = x < best ? x : best;
-#else
-	unsigned int i;
-
-	for (i = 0; i < 8U; i++) {
-		x = (unsigned int)p[i] << 8 | (first + i * step);
-		best = x < best ? x : best;
-	}
-#endif
 	return best;
+}
+
+/* the same for 32 sums, with the ones of even numbers on their own */
+TD_INLINE unsigned int smallest_of_32(v16u16 even, v16u16 odd)
+{
+	uint16_t sums[32];
+	unsigned int best;
+
+	memcpy(sums, &even, 32);
+	memcpy(sums + 16, &odd, 32);
+	best = smallest(~0U, sums, 0, 2);
+	best = smallest(best, sums + 8, 16, 2);
+	best = smallest(best, sums + 16, 1, 2);
+	return smallest(best, sums + 24, 17, 2);
+}
+
+/* the token table with the fewest bits */
+TD_INLINE unsigned int choose_token_set(const uint32_t *tokens, unsigned int n)
+{
+	v16u16 even = { 0 }, odd = { 0 };
+	unsigned int i = 0;
+
+#define COST(x) (*(const v32u8 *)td_tables.token_cost[tokens[i + (x)]])
+	/* 8 costs of at most 31 bits fit a byte; few additions have to wait */
+	while (i < n) {
+		v32u8 a = { 0 };
+
+		if (n - i >= 8U) {
+			a = ((COST(0U) + COST(1U)) + (COST(2U) + COST(3U))) +
+			    ((COST(4U) + COST(5U)) + (COST(6U) + COST(7U)));
+			i += 8U;
+		} else {
+			for (; i < n; i++)
+				a += COST(0U);
+		}
+		even += (v16u16)a & 255U;
+		odd += (v16u16)a >> 8;
+	}
+#undef COST
+	return smallest_of_32(even, odd) & 255U;
 }
 
 /* the literal table with the fewest bits; about how many are returned */
@@ -79,7 +109,6 @@ TD_INLINE unsigned int choose_lit_set(const uint8_t *lits, unsigned int n,
 	/* of many literals, the first 4 of every 8 will do */
 	const unsigned int step = n >= 512U ? 8U : 4U, all = 24U * step;
 	v16u16 even = { 0 }, odd = { 0 };
-	uint16_t sums[TD_LIT_SETS];
 	unsigned int i = 0, k, best;
 
 #define COST(x) (*(const v32u8 *)td_tables.lit_cost[lits[x]])
@@ -108,12 +137,7 @@ TD_INLINE unsigned int choose_lit_set(const uint8_t *lits, unsigned int n,
 		odd += (v16u16)a >> 8;
 	}
 #undef COST
-	memcpy(sums, &even, 32);
-	memcpy(sums + 16, &odd, 32);
-	best = smallest(~0U, sums, 0, 2);
-	best = smallest(best, sums + 8, 16, 2);
-	best = smallest(best, sums + 16, 1, 2);
-	best = smallest(best, sums + 24, 17, 2);
+	best = smallest_of_32(even, odd);
 	*set = best & 255U;
 	best >>= 8;
 	/* i literals were gone through, and of 8 of them 4 counted */
@@ -249,11 +273,7 @@ TD_INLINE int any_above(v4u64 v, long long max)
 	typedef long long v4 __attribute__((vector_size(32)));
 	v4 above = (v4)v > max;
 
-#ifdef __AVX2__
 	return !__builtin_ia32_ptestz256(above, above);
-#else
-	return (above[0] | above[1] | above[2] | above[3]) != 0;
-#endif
 }
 
 /* tokens to codes, with their lengths in the low 5 bits; the bytes of each stream */
@@ -423,7 +443,7 @@ TD_INLINE int any_short(const unsigned int *size, unsigned int n)
 TD_INLINE uint8_t *put_number(uint8_t *p, int v)
 {
 	*p = (uint8_t)v;
-	if (td_likely(v >= -127 && v <= 127))
+	if (td_likely(v >= -126 && v <= 127))
 		return p + 1;
 	*p = 128;
 	p[1] = (uint8_t)v;
@@ -447,8 +467,6 @@ static TD_NOINLINE size_t compress_page(struct work *w, const uint8_t *page,
 	int diff[TD_PAIRS];
 	unsigned int seq_size[TD_SEQ_STREAMS], size[TD_LIT_STREAMS];
 	uint8_t *begin[TD_PAIRS], *end[TD_PAIRS];
-	v16u16 cost = { 0 }, cost1 = { 0 };
-	uint16_t cost_out[TD_TOKEN_SETS];
 	uint32_t h;
 
 	n_seqs = td_match(w->u.match.table, page, &w->s.match, w->u.match.lits,
@@ -465,20 +483,7 @@ static TD_NOINLINE size_t compress_page(struct work *w, const uint8_t *page,
 		memcpy(w->s.out.token + i, &token, 32);
 		memcpy(w->s.out.raw + i, &raw, 32);
 	}
-#define COST(x)                                                             \
-	__builtin_convertvector(                                            \
-		*(const v16u8 *)td_tables.token_cost[w->s.out.token[x]], v16u16)
-	for (i = 0; i + 1U < n_seqs; i += 2U) {
-		cost += COST(i);
-		cost1 += COST(i + 1U);
-	}
-	if (i < n_seqs)
-		cost += COST(i);
-#undef COST
-	cost += cost1;
-	memcpy(cost_out, &cost, sizeof(cost_out));
-	tok_set = smallest(smallest(~0U, cost_out, 0, 1), cost_out + 8, 8, 1) &
-		  255U;
+	tok_set = choose_token_set(w->s.out.token, n_seqs);
 	code_seqs(w, n_seqs, td_tables.token_enc[tok_set], seq_size);
 
 	lit_size = n_lits;
@@ -513,13 +518,14 @@ static TD_NOINLINE size_t compress_page(struct work *w, const uint8_t *page,
 
 	diff[0] = (int)first_pair - (int)(seqs_size / 2U);
 	if (n_pairs) {
-		p = put_number(p, (int)lit_size -
-				  (int)td_expected(n_lits, lit_set));
 		for (i = 1; i < TD_PAIRS; i++)
 			diff[i] = (int)pair[i - 1U] - (int)(lit_size / 4U);
 		for (i = 0; i < TD_PAIRS; i++)
 			large |= (unsigned int)(diff[i] + 8) >> 4;
-		large = large != 0U;
+		if (large)
+			*p++ = TD_LARGE;
+		p = put_number(p, (int)lit_size -
+				  (int)td_expected(n_lits, lit_set));
 	}
 	if (n_pairs && !large) {
 		*p++ = (uint8_t)((diff[0] + 8) | (diff[1] + 8) << 4);
@@ -532,7 +538,7 @@ static TD_NOINLINE size_t compress_page(struct work *w, const uint8_t *page,
 	if (total >= TD_PAGE || total > cap)
 		return total;
 
-	h = n_lits | n_seqs << 12 | large << 22 | tok_set << 23 | lit_set << 27;
+	h = n_lits | n_seqs << 12 | tok_set << 22 | lit_set << 27;
 	memcpy(dst, &h, 4);
 	/* the streams that are written over the rest of it have 15 bytes */
 	memcpy(dst + 4, sizes, 16);
@@ -566,95 +572,15 @@ static TD_NOINLINE size_t compress_page(struct work *w, const uint8_t *page,
 	return total;
 }
 
-TD_INLINE int td_any(td_v32 v)
-{
-#ifdef __AVX2__
-	typedef long long v4 __attribute__((vector_size(32)));
-
-	return !__builtin_ia32_ptestz256((v4)v, (v4)v);
-#else
-	td_words w = (td_words)v;
-
-	return (w[0] | w[1] | w[2] | w[3]) != 0;
-#endif
-}
-
-/* 4 words at so many places are looked at, to choose the stride */
-#define SAMPLES 8U
-#define SAMPLE_STEP (61U * 8U)
-
-/*
- * Text has no bytes of 0, and most of the words in tables do. So no time is
- * lost for text: the first bytes are needed at once anyway.
- */
-TD_INLINE int may_have_tables(const uint8_t *page)
-{
-	const td_v32 *p = (const td_v32 *)page;
-
-	return td_any((td_v32)(p[0] == 0) | (td_v32)(p[1] == 0) |
-		      (td_v32)(p[2] == 0) | (td_v32)(p[3] == 0));
-}
-
-/*
- * Pages with tables of numbers or addresses that grow by the same amount have
- * few matches, but the differences of their words have many. Returns how many
- * words before is best to take away, or 0 for none. A sampled word speaks for a
- * stride with 5 if its difference is the one of the word before it, too, and is
- * not 0: then it is for free only there. It speaks against it with 2 if the two
- * are not the same. That is, 7, 2 and 0, less 2 for all of them.
- */
-static TD_NOINLINE unsigned int choose_stride(const uint8_t *page)
-{
-	const uint8_t *from = page + 16U * TD_MAX_STRIDE;
-	unsigned int best = 4U * SAMPLES * 2U + 10U, stride = 0, s, i;
-
-	/* the samples are in no order that a CPU would see */
-	for (i = 0; i < TD_PAGE; i += 64U)
-		__builtin_prefetch(page + i);
-	for (s = 1; s <= TD_MAX_STRIDE; s++) {
-		td_words sum = { 0 };
-		unsigned int votes;
-
-#pragma GCC unroll 8
-		for (i = 0; i < SAMPLES; i++) {
-			const uint8_t *p = from + i * SAMPLE_STEP;
-			td_words a = *(const td_words *)p;
-			td_words b = *(const td_words *)(p - 8U * s);
-			td_words c = *(const td_words *)(p - 16U * s);
-			td_words d = a - b;
-
-			sum += (td_words)(d == b - c) &
-			       (7U ^ ((td_words)(a == b) & 5U));
-		}
-		votes = (unsigned int)(sum[0] + sum[1] + sum[2] + sum[3]);
-		if (votes > best) {
-			best = votes;
-			stride = s;
-		}
-	}
-	return stride;
-}
-
 size_t tandem_compress(void *mem, const void *page, void *block, size_t cap)
 {
 	struct work *w = mem;
 	const uint8_t *src = page;
 	uint8_t *dst = block;
-	unsigned int stride = 0, i;
+	unsigned int stride = td_differences(src, w->diff);
 	size_t size;
 
-	if (may_have_tables(src))
-		stride = choose_stride(src);
 	if (stride) {
-		memcpy(w->diff, src, 8U * TD_MAX_STRIDE);
-		for (i = stride; i < TD_MAX_STRIDE; i++)
-			td_store64(w->diff + 8U * i,
-				   td_load64(src + 8U * i) -
-					   td_load64(src + 8U * (i - stride)));
-		for (i = 8U * TD_MAX_STRIDE; i < TD_PAGE; i += 32U)
-			*(td_words *)(w->diff + i) =
-				*(const td_words *)(src + i) -
-				*(const td_words *)(src + i - 8U * stride);
 		size = compress_page(w, w->diff, dst + TD_DIFF_HEAD,
 				     cap < TD_DIFF_HEAD ? 0 : cap - TD_DIFF_HEAD);
 		size += TD_DIFF_HEAD;

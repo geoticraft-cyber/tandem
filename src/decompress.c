@@ -354,15 +354,11 @@ TD_INLINE void copy32(uint8_t *d, const uint8_t *m)
 TD_INLINE const uint8_t *from(const uint8_t *p, const uint8_t *none,
 			      unsigned int n, unsigned int min)
 {
-#ifdef __x86_64__
 	__asm__("cmpl %3, %2\n\tcmovb %1, %0"
 		: "+r"(p)
 		: "r"(none), "r"(n), "ri"(min)
 		: "cc");
 	return p;
-#else
-	return n < min ? none : p;
-#endif
 }
 
 /*
@@ -597,7 +593,7 @@ static int decompress_page(struct work *w, const uint8_t *src, size_t size,
 {
 	const uint8_t *end = page + TD_PAGE;
 	struct copy c = { page, w->lits, 1 };
-	unsigned int n_lits, n_seqs, set, i, at = 0, used = 0;
+	unsigned int n_lits, n_seqs, set, i, at = 0, used = 0, large = 0;
 	long lit_size, seqs_size, diff[TD_PAIRS], pair;
 	struct stream s[TD_SEQ_STREAMS];
 	const uint32_t *dec;
@@ -615,7 +611,7 @@ static int decompress_page(struct work *w, const uint8_t *src, size_t size,
 	n_lits = h & 4095U;
 	n_seqs = h >> 12 & 1023U;
 	set = h >> 27;
-	dec = td_tables.token_dec[h >> 23 & 15U];
+	dec = td_tables.token_dec[h >> 22 & 31U];
 	/* most of it will be used, and is here once the literals are decoded */
 	for (i = 0; i < 1U << TD_TOKEN_BITS; i += 64U / sizeof(*dec))
 		__builtin_prefetch(dec + i);
@@ -625,11 +621,13 @@ static int decompress_page(struct work *w, const uint8_t *src, size_t size,
 
 	lit_size = (long)n_lits;
 	if (set != TD_LIT_RAW) {
+		large = src[first] == TD_LARGE;
+		first += large;
 		if (!get_number(src, size, &first, &lit_size))
 			return -1;
 		lit_size += (long)td_expected(n_lits, set);
 	}
-	if (set != TD_LIT_RAW && !(h >> 22 & 1U)) {
+	if (set != TD_LIT_RAW && !large) {
 		for (i = 0; i < TD_PAIRS; i++)
 			diff[i] = (long)(src[first + i / 2U] >> i % 2U * 4U &
 					 15U) - 8;

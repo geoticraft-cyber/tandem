@@ -1,10 +1,12 @@
-# The tandem format
+# The tandem format, version 2
+
+It has nothing in common with blocks of version 1, and there is no mark in a block that tells them apart.
 
 A block is one page of 4096 bytes. All numbers are little endian. `src/format.h` has the same in constants.
 
 | Part | Content |
 |---|---|
-| Header, 4 bytes | From the low bit: literals (12 bits), sequences (10), large differences (1), token table (4), literal table (5) |
+| Header, 4 bytes | From the low bit: literals (12 bits), sequences (10), token table (5), literal table (5) |
 | Sizes, mostly 1 to 5 bytes | How the sizes of the parts differ from what is expected, see below |
 | Sequences | 2 pairs of streams. The second ends where the literals start |
 | Literals | 4 pairs of streams up to the end of the block, or for literal table 31 the bytes as they are |
@@ -24,7 +26,7 @@ without a byte of 0 in the first 128 are taken for text, and not looked at.
 ## Sizes
 
 The parts of a page are mostly about as large as one would think, so only the differences are stored. A number is 1 byte
-from -127 to 127, or -128 and then 2 bytes.
+from -126 to 127, or -128 and then 2 bytes.
 
 1. Only for coded literals: a number, the size of all literals less `literals * mean / 256`. Each literal table has a
    mean, about 1/32 bits of a literal. Raw literals have the size that the header says. The sequences have the rest of
@@ -33,8 +35,8 @@ from -127 to 127, or -128 and then 2 bytes.
 3. Only for coded literals: the sizes of the first 3 pairs of literal streams, each less a quarter of the size of all
    literals. The last pair has the rest.
 
-2 and 3 are 4 values. If all are from -8 to 7 they take half a byte each, from the low bits on, plus 8. If not, the header
-says "large differences", and they are numbers. For raw literals, 2 always is a number.
+2 and 3 are 4 values. If all are from -8 to 7 they take half a byte each, from the low bits on, plus 8. If not, all
+are numbers, and a byte of -127 is in front of the first size. For raw literals, 2 always is a number.
 
 ## Pairs of streams
 
@@ -49,7 +51,7 @@ Sequence `i` is in stream `i % 4`, literal `i` in stream `i % 8`.
 
 A sequence is a number of literals and then a match: a length, and an offset back into the page. It is written as
 
-1. the code of its token, at most 10 bits, from one of 16 tables;
+1. the code of its token, at most 10 bits, from one of 32 tables;
 2. the raw bits of the offset, then those of the match length, then those of the literal length.
 
 The token joins a row of literal lengths, a row of match lengths and an offset class: `(class * 19 + match row) * 8 +
@@ -96,6 +98,16 @@ over the literals that are already looked up, and tokens and raw bits go over th
 written right into the block: their sizes are added up before. The two of a pair write over each other's end where they
 meet, so their last 8 bytes are written again when all are done. The decompressor takes at most 256 sequences through all
 steps at a time.
+
+## Blocks that are damaged or made to do harm
+
+- The decompressor never reads or writes outside of its buffers, whatever is in the block, and also if the block changes
+  while it is read. Each step checks its input before it uses it: the sizes, the ends of the streams, the offsets, and
+  that the lengths give one page.
+- The compressor does not either if the page changes meanwhile. The block is then valid, but of no page there ever was.
+- Neither a block nor a page ever has bytes in it that were in the scratch memory or the output buffer before.
+- There is no checksum: a damaged block can give a wrong page and no error. Whoever needs to know has to store one.
+- The scratch memory holds parts of the page after a call. Clear it if that matters.
 
 ## Tables
 

@@ -27,19 +27,10 @@ typedef uint8_t td_v32 __attribute__((vector_size(32), aligned(1), may_alias));
 /* bit i: are bytes i of a and b the same? */
 TD_INLINE uint32_t td_equal32(const uint8_t *a, const uint8_t *b)
 {
-#ifdef __AVX2__
 	typedef char v __attribute__((vector_size(32)));
 
 	return (uint32_t)__builtin_ia32_pmovmskb256(
 		(v)(*(const td_v32 *)a == *(const td_v32 *)b));
-#else
-	uint32_t m = 0;
-	unsigned int i;
-
-	for (i = 0; i < 32U; i++)
-		m |= (uint32_t)(a[i] == b[i]) << i;
-	return m;
-#endif
 }
 
 /* how many bytes at a and b are the same, up to max */
@@ -330,6 +321,91 @@ TD_INLINE unsigned int td_match(uint16_t *__restrict table,
 	memcpy(s.lit, src + s.anchor, TD_PAGE - s.anchor);
 	*n_lits = (unsigned int)(s.lit - lits) + TD_PAGE - s.anchor;
 	return s.n;
+}
+
+TD_INLINE int td_any(td_v32 v)
+{
+	typedef long long v4 __attribute__((vector_size(32)));
+
+	return !__builtin_ia32_ptestz256((v4)v, (v4)v);
+}
+
+/* 4 words at so many places are looked at, to choose the stride */
+#define SAMPLES 8U
+#define SAMPLE_STEP (61U * 8U)
+
+/*
+ * Text has no bytes of 0, and most of the words in tables do. So no time is
+ * lost for text: the first bytes are needed at once anyway.
+ */
+TD_INLINE int may_have_tables(const uint8_t *page)
+{
+	const td_v32 *p = (const td_v32 *)page;
+
+	return td_any((td_v32)(p[0] == 0) | (td_v32)(p[1] == 0) |
+		      (td_v32)(p[2] == 0) | (td_v32)(p[3] == 0));
+}
+
+/*
+ * Pages with tables of numbers or addresses that grow by the same amount have
+ * few matches, but the differences of their words have many. Returns how many
+ * words before is best to take away, or 0 for none. A sampled word speaks for a
+ * stride with 5 if its difference is the one of the word before it, too, and is
+ * not 0: then it is for free only there. It speaks against it with 2 if the two
+ * are not the same. That is, 7, 2 and 0, less 2 for all of them.
+ */
+static TD_NOINLINE unsigned int choose_stride(const uint8_t *page)
+{
+	const uint8_t *from = page + 16U * TD_MAX_STRIDE;
+	unsigned int best = 4U * SAMPLES * 2U + 10U, stride = 0, s, i;
+
+	/* the samples are in no order that a CPU would see */
+	for (i = 0; i < TD_PAGE; i += 64U)
+		__builtin_prefetch(page + i);
+	for (s = 1; s <= TD_MAX_STRIDE; s++) {
+		td_words sum = { 0 };
+		unsigned int votes;
+
+#pragma GCC unroll 8
+		for (i = 0; i < SAMPLES; i++) {
+			const uint8_t *p = from + i * SAMPLE_STEP;
+			td_words a = *(const td_words *)p;
+			td_words b = *(const td_words *)(p - 8U * s);
+			td_words c = *(const td_words *)(p - 16U * s);
+			td_words d = a - b;
+
+			sum += (td_words)(d == b - c) &
+			       (7U ^ ((td_words)(a == b) & 5U));
+		}
+		votes = (unsigned int)(sum[0] + sum[1] + sum[2] + sum[3]);
+		if (votes > best) {
+			best = votes;
+			stride = s;
+		}
+	}
+	return stride;
+}
+
+/* the page of differences to out, and its stride, or 0 if there is none */
+TD_INLINE unsigned int td_differences(const uint8_t *src, uint8_t *out)
+{
+	unsigned int stride, i;
+
+	if (!may_have_tables(src))
+		return 0;
+	stride = choose_stride(src);
+	if (!stride)
+		return 0;
+	memcpy(out, src, 8U * TD_MAX_STRIDE);
+	for (i = stride; i < TD_MAX_STRIDE; i++)
+		td_store64(out + 8U * i,
+			   td_load64(src + 8U * i) -
+				   td_load64(src + 8U * (i - stride)));
+	for (i = 8U * TD_MAX_STRIDE; i < TD_PAGE; i += 32U)
+		*(td_words *)(out + i) =
+			*(const td_words *)(src + i) -
+			*(const td_words *)(src + i - 8U * stride);
+	return stride;
 }
 
 #endif
