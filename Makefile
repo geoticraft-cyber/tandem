@@ -43,9 +43,13 @@ build/race: test/race.c test/pages.h $(DEP)
 	@mkdir -p build
 	$(CC) $(CFLAGS) $(SAN) -pthread test/race.c $(SRC) -o $@
 
+build/change: test/change.c test/pages.h $(DEP)
+	@mkdir -p build
+	$(CC) $(CFLAGS) $(SAN) test/change.c -o $@
+
 # round trips, the same blocks from other compiler flags, damaged blocks,
 # and pages and blocks that change meanwhile
-test: build/roundtrip build/roundtrip-avx2 build/roundtrip-san build/fuzz build/race
+test: build/roundtrip build/roundtrip-avx2 build/roundtrip-san build/fuzz build/race build/change
 	build/roundtrip > build/a
 	build/roundtrip-avx2 > build/b
 	build/roundtrip-san > build/c
@@ -54,6 +58,7 @@ test: build/roundtrip build/roundtrip-avx2 build/roundtrip-san build/fuzz build/
 	cat build/a
 	build/fuzz 1 10
 	build/race 5
+	build/change 5
 
 clean:
 	rm -rf build

@@ -133,10 +133,12 @@ static TD_NOINLINE uint8_t *td_put_long(struct td_seqs *seqs, uint8_t *seq,
  * most TD_NEAR bytes on, it is the next match, and nothing else is tried: in
  * memory pages most matches are like that, and so they take no branch that is
  * hard to predict. Before one further on, a table of the last position of each
- * hash is searched for a match, but one shorter than TD_LONG_MATCH and right
- * before it is left for it. This is also done after TD_REPEATS matches in a
- * row without it, or a poor offset could stay for a whole page. A match from the table grows backward into the
- * literals before it.
+ * hash is searched for a match, but not right before it: about every second time
+ * there is one, which is hard to predict, and most are too short to be better.
+ * This is also done after TD_REPEATS matches in a row without it, or a poor
+ * offset could stay for a whole page, and then right before it a match of
+ * TD_LONG_MATCH is taken. A match from the table grows backward into the literals
+ * before it.
  *
  * There are never more than TD_MAX_SEQS: each takes 4 bytes of the page or more,
  * and the first one also a literal.
@@ -159,7 +161,7 @@ TD_INLINE void td_match_to(struct td_matcher *s, unsigned int end, int fast,
 
 	while (td_likely(pos < end)) {
 		uint32_t same, run, stopped;
-		size_t base = pos, stop, from;
+		size_t base = pos, stop, from, limit;
 		unsigned int len, ll, off = 0, near, none = 29;
 		uint64_t v;
 
@@ -181,6 +183,10 @@ TD_INLINE void td_match_to(struct td_matcher *s, unsigned int end, int fast,
 		    td_likely(seq < search))
 			goto repeat;
 		search = seq + 4U * TD_REPEATS;
+		limit = stop - (near != none && near > TD_NEAR);
+		/* never, but if the page is changed meanwhile */
+		if (td_unlikely(pos >= limit))
+			goto repeat;
 		for (;;) {
 			unsigned int back;
 			size_t h;
@@ -190,10 +196,12 @@ TD_INLINE void td_match_to(struct td_matcher *s, unsigned int end, int fast,
 			from = table[h];
 			table[h] = (uint16_t)pos;
 			if (td_load32(src + from) != (uint32_t)v) {
-				if (td_likely(++pos != stop))
+				if (td_likely(++pos != limit))
 					continue;
 				if (near == none)
 					goto next;
+				table[td_hash(td_load64(src + stop - 1U))] =
+					(uint16_t)(stop - 1U);
 				goto repeat;
 			}
 			if (fast) {

@@ -76,9 +76,10 @@ TD_INLINE unsigned int smallest_of_32(v16u16 even, v16u16 odd)
 	return smallest(best, sums + 24, 17, 2);
 }
 
-/* the token table with the fewest bits */
+/* the token table with about the fewest bits; of many tokens, 8 of 16 count */
 TD_INLINE unsigned int choose_token_set(const uint32_t *tokens, unsigned int n)
 {
+	const unsigned int step = n >= 160U ? 16U : 8U;
 	v16u16 even = { 0 }, odd = { 0 };
 	unsigned int i = 0;
 
@@ -90,7 +91,7 @@ TD_INLINE unsigned int choose_token_set(const uint32_t *tokens, unsigned int n)
 		if (n - i >= 8U) {
 			a = ((COST(0U) + COST(1U)) + (COST(2U) + COST(3U))) +
 			    ((COST(4U) + COST(5U)) + (COST(6U) + COST(7U)));
-			i += 8U;
+			i += step;
 		} else {
 			for (; i < n; i++)
 				a += COST(0U);
@@ -106,8 +107,9 @@ TD_INLINE unsigned int choose_token_set(const uint32_t *tokens, unsigned int n)
 TD_INLINE unsigned int choose_lit_set(const uint8_t *lits, unsigned int n,
 				      unsigned int *set)
 {
-	/* of many literals, the first 4 of every 8 will do */
-	const unsigned int step = n >= 512U ? 8U : 4U, all = 24U * step;
+	/* of many literals, the first 4 of every 8 or 16 will do */
+	const unsigned int step = n >= 768U ? 16U : n >= 512U ? 8U : 4U;
+	const unsigned int all = 24U * step;
 	v16u16 even = { 0 }, odd = { 0 };
 	unsigned int i = 0, k, best;
 
@@ -140,8 +142,8 @@ TD_INLINE unsigned int choose_lit_set(const uint8_t *lits, unsigned int n,
 	best = smallest_of_32(even, odd);
 	*set = best & 255U;
 	best >>= 8;
-	/* i literals were gone through, and of 8 of them 4 counted */
-	return step == 4U ? best : 2U * best * n / i;
+	/* i literals were gone through, and of step of them 4 counted */
+	return step == 4U ? best : step / 4U * best * n / i;
 }
 
 typedef uint64_t v4u64 __attribute__((vector_size(32)));

@@ -6,9 +6,9 @@ sequences at once.
 
 Compared with [seqlz](https://github.com/martinus/seqlz) at level 2, on 11 sets of pages:
 
-- **Smaller** on all 11, 12.1% on average.
-- **Faster to decompress** on all 11, 30.9% on average.
-- **Faster to compress** on 9, the same on JSON, and 4.0% slower on logs; 7.3% faster on average over all 11.
+- **Smaller** on all 11, 12.0% on average.
+- **Faster to decompress** on all 11, 30.5% on average.
+- **Faster to compress** on all 11, 8.5% on average, but only 1% to 2% on JSON and logs.
 
 This is version 2. It cannot read blocks of version 1, and the format can still change. No release has been made, and
 nothing uses it yet.
@@ -19,29 +19,29 @@ tandem as the change from seqlz level 2; lower is better.
 
 | Pages | Bytes, seqlz → tandem | Compress, µs | Decompress, µs |
 |---|---|---|---|
-| Chromium, redis, vim, rustc | 665.7 → **571.0** (-14.2%) | 4.81 → **4.47** (-7.1%) | 2.02 → **1.55** (-23.4%) |
-| A compiler, awk, jq | 915.7 → **803.0** (-12.3%) | 6.23 → **5.90** (-5.2%) | 2.19 → **1.98** (-9.7%) |
-| PHP, Go, gdb | 655.1 → **530.3** (-19.0%) | 4.18 → **3.77** (-9.7%) | 1.75 → **1.43** (-18.4%) |
-| Python, Node | 835.1 → **661.7** (-20.8%) | 6.19 → **5.31** (-14.3%) | 2.56 → **1.69** (-34.0%) |
-| Java, Ruby, Perl (trained on, see below) | 888.5 → **729.8** (-17.9%) | 5.51 → **5.08** (-7.7%) | 2.28 → **1.77** (-22.4%) |
-| Mixed: memory and files | 1512.1 → **1386.9** (-8.3%) | 7.15 → **6.29** (-12.1%) | 2.70 → **1.72** (-36.4%) |
-| Hard pages of Python and Node | 1841.3 → **1779.2** (-3.4%) | 9.94 → **9.45** (-5.0%) | 3.81 → **2.50** (-34.6%) |
-| JSON | 1088.0 → **983.7** (-9.6%) | 6.33 → 6.33 (-0.1%) | 3.06 → **1.51** (-50.6%) |
-| Logs | 1403.4 → **1253.6** (-10.7%) | 7.36 → 7.65 (+4.0%) | 3.27 → **1.95** (-40.4%) |
-| Source code | 1394.9 → **1365.5** (-2.1%) | 8.95 → **8.20** (-8.4%) | 3.54 → **2.17** (-38.6%) |
-| Programs and libraries | 1834.2 → **1569.0** (-14.5%) | 8.58 → **7.31** (-14.8%) | 3.26 → **2.22** (-31.8%) |
-| Mean change | -12.1% | -7.3% | -30.9% |
+| Chromium, redis, vim, rustc | 665.7 → **571.9** (-14.1%) | 4.84 → **4.48** (-7.4%) | 2.04 → **1.59** (-22.2%) |
+| A compiler, awk, jq | 915.7 → **804.2** (-12.2%) | 6.44 → **6.03** (-6.3%) | 2.30 → **2.08** (-9.5%) |
+| PHP, Go, gdb | 655.1 → **530.8** (-19.0%) | 4.29 → **3.82** (-11.0%) | 1.80 → **1.48** (-17.8%) |
+| Python, Node | 835.1 → **661.9** (-20.7%) | 6.45 → **5.50** (-14.7%) | 2.69 → **1.83** (-31.8%) |
+| Java, Ruby, Perl (trained on, see below) | 888.5 → **731.5** (-17.7%) | 5.53 → **5.00** (-9.6%) | 2.28 → **1.77** (-22.4%) |
+| Mixed: memory and files | 1512.1 → **1387.0** (-8.3%) | 7.46 → **6.49** (-13.1%) | 2.89 → **1.83** (-36.7%) |
+| Hard pages of Python and Node | 1841.3 → **1779.6** (-3.4%) | 10.13 → **9.63** (-4.9%) | 3.90 → **2.56** (-34.4%) |
+| JSON | 1088.0 → **979.7** (-10.0%) | 6.42 → **6.36** (-1.1%) | 3.15 → **1.57** (-50.3%) |
+| Logs | 1403.4 → **1257.6** (-10.4%) | 7.29 → **7.16** (-1.8%) | 3.26 → **1.95** (-40.3%) |
+| Source code | 1394.9 → **1364.7** (-2.2%) | 8.96 → **8.17** (-8.8%) | 3.61 → **2.22** (-38.5%) |
+| Programs and libraries | 1834.2 → **1570.1** (-14.4%) | 8.65 → **7.35** (-15.0%) | 3.37 → **2.31** (-31.3%) |
+| Mean change | -12.0% | -8.5% | -30.5% |
 
 lz4 has 28% to 71% larger pages than seqlz. It compresses about as fast, and needs 43% less time to decompress.
 
 With cold caches, closer to what zram sees (6 MB of other memory are read before each page, up to 1200 pages per set),
-the mean changes from seqlz are -5.7% to compress and -21.9% to decompress. It is faster to decompress on all 11 sets, by 5%
-at least, and faster to compress on all but logs, where it needs 2% more.
+the mean changes from seqlz are -6.6% to compress and -21.0% to decompress. It is faster on all 11 sets, by 3% at
+least to compress and 8% to decompress.
 
 How: a shared cloud VM, Intel Xeon (Sapphire Rapids), one core, gcc 16, `-O2 -march=x86-64-v3 -mtune=skylake`, and
 for the others the flags that are best for them. All are in one process and take turns every 64 pages in random order,
 and the time of a page is its fastest pass. Runs in which the clock of the
-machine was much lower were repeated, here the ones of the compiler, PHP, Python and logs. Nothing is measured on other
+machine was much lower were repeated. Nothing is measured on other
 CPUs, on phones or in a kernel. The pages are not in the repository, as memory dumps can hold private data. Try it on
 your own:
 
@@ -80,8 +80,8 @@ make ARCH="-march=skylake -Wa,-mbranches-within-32B-boundaries"
 
 `make test` round-trips 50000 made pages in buffers of exact size, checks that builds with other flags and with sanitizers
 write the same blocks, and that no block or page depends on what was in memory before. Then it decompresses damaged
-blocks for 10 seconds, and for 5 seconds works on pages and blocks that another thread writes to. `build/roundtrip` and
-`build/fuzz` also take files of pages.
+blocks for 10 seconds, and for 5 seconds each works on pages and blocks that another thread writes to, and on pages that
+change at the worst times. `build/roundtrip` and `build/fuzz` also take files of pages.
 
 [docs/format.md](docs/format.md) describes the format and why it is fast.
 
