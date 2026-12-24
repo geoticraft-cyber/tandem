@@ -408,34 +408,46 @@ TD_INLINE uint64_t repeated(const uint8_t *d, unsigned int off)
 static TD_NOINLINE void copy_match(uint8_t *d, unsigned int ml,
 				   unsigned int off)
 {
-	const uint8_t *stop = d + ml, *m = d - off;
+	const uint8_t *stop = d + ml, *m = d - off, *far;
 
 	if (off >= 32U) {
 		/* most are not longer than this */
 		*(copy32_t *)d = *(const copy32_t *)m;
 		*(copy32_t *)(d + 32) = *(const copy32_t *)(m + 32);
-		for (d += 64, m += 64; td_unlikely(d < stop); d += 32, m += 32)
-			*(copy32_t *)d = *(const copy32_t *)m;
-		return;
-	}
-	if (off < 8U) {
-		uint64_t v = repeated(d, off);
-
-		if (!(off & (off - 1U))) {
-			/* the same 8 bytes again and again */
-			fill64_t fill = { v, v, v, v };
-
-			*(fill64_t *)d = fill;
-			for (d += 32; d < stop; d += 32)
-				*(fill64_t *)d = fill;
+		if (td_likely(ml <= 64U))
 			return;
+		far = d + 3U * off;
+		for (d += 64, m += 64; d < stop && d < far; d += 32, m += 32)
+			*(copy32_t *)d = *(const copy32_t *)m;
+	} else {
+		if (off <= 8U) {
+			uint64_t v = off < 8U ? repeated(d, off) : td_load64(m);
+
+			if (!(off & (off - 1U))) {
+				/* the same 8 bytes again and again */
+				fill64_t fill = { v, v, v, v };
+
+				*(fill64_t *)d = fill;
+				for (d += 32; d < stop; d += 32)
+					*(fill64_t *)d = fill;
+				return;
+			}
+			td_store64(d, v);
+			d += 8;
+			off += more[off];
+			m = d - off;
 		}
-		td_store64(d, v);
-		d += 8;
-		m = d - off - more[off];
+		far = d + 3U * off;
+		for (; d < stop && d < far; d += 32, m += 32)
+			copy32(d, m);
 	}
-	for (; d < stop; d += 32, m += 32)
-		copy32(d, m);
+	/*
+	 * What is 4 offsets before is the same. For offsets that are multiples
+	 * of 8, one store wrote all of each load, and for others it is longer
+	 * ago: a load of parts of two recent stores has to wait for both.
+	 */
+	for (m = d - 4U * (size_t)off; d < stop; d += 32, m += 32)
+		*(copy32_t *)d = *(const copy32_t *)m;
 }
 
 /* the same, but nothing past the end of the match is written: it may be the end
@@ -535,10 +547,55 @@ TD_INLINE int get_number(const uint8_t *src, size_t size, size_t *at, long *v)
 	return 1;
 }
 
-int tandem_decompress(void *mem, const void *block, size_t size, void *page)
+/* a page of differences to the page */
+static TD_NOINLINE void add_up(uint8_t *page, unsigned int stride)
 {
-	struct work *w = mem;
-	const uint8_t *src = block, *end = (uint8_t *)page + TD_PAGE;
+	typedef uint64_t v2 __attribute__((vector_size(16), aligned(1), may_alias));
+	uint8_t *p = page, *end = page + TD_PAGE;
+
+	/* what a load would have to wait for is kept, where it is easy */
+	if (stride == 1U) {
+		uint64_t a = 0;
+
+		for (; p < end; p += 8)
+			td_store64(p, a += td_load64(p));
+	} else if (stride == 2U) {
+		v2 a = { 0 };
+
+		for (; p < end; p += 16)
+			*(v2 *)p = a += *(v2 *)p;
+	} else if (stride == 3U) {
+		uint64_t a = 0, b = 0, c = 0;
+
+		for (; p < end - 16; p += 24) {
+			td_store64(p, a += td_load64(p));
+			td_store64(p + 8, b += td_load64(p + 8));
+			td_store64(p + 16, c += td_load64(p + 16));
+		}
+		td_store64(p, a + td_load64(p));
+		td_store64(p + 8, b + td_load64(p + 8));
+	} else if (stride == 4U) {
+		td_words a = { 0 };
+
+		for (; p < end; p += 32)
+			*(td_words *)p = a += *(td_words *)p;
+	} else if (stride == 8U) {
+		td_words a = { 0 }, b = { 0 };
+
+		for (; p < end; p += 64) {
+			*(td_words *)p = a += *(td_words *)p;
+			*(td_words *)(p + 32) = b += *(td_words *)(p + 32);
+		}
+	} else {
+		for (p += 8U * stride; p < end; p += 8)
+			td_store64(p, td_load64(p) + td_load64(p - 8U * stride));
+	}
+}
+
+static int decompress_page(struct work *w, const uint8_t *src, size_t size,
+			   uint8_t *page)
+{
+	const uint8_t *end = page + TD_PAGE;
 	struct copy c = { page, w->lits, 1 };
 	unsigned int n_lits, n_seqs, set, i, at = 0, used = 0;
 	long lit_size, seqs_size, diff[TD_PAIRS], pair;
@@ -621,5 +678,20 @@ int tandem_decompress(void *mem, const void *block, size_t size, void *page)
 	if (at + n_lits - used != TD_PAGE)
 		return -1;
 	memcpy(c.op, c.lit, TD_PAGE - at);
+	return 0;
+}
+
+int tandem_decompress(void *mem, const void *block, size_t size, void *page)
+{
+	const uint8_t *src = block;
+	unsigned int stride;
+
+	if (size < 4U || td_load32(src) << 10 >> 22)
+		return decompress_page(mem, src, size, page);
+	stride = src[0];
+	if (!stride || stride > TD_MAX_STRIDE || src[1] || src[2] ||
+	    decompress_page(mem, src + TD_DIFF_HEAD, size - TD_DIFF_HEAD, page))
+		return -1;
+	add_up(page, stride);
 	return 0;
 }

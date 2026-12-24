@@ -32,6 +32,7 @@ struct work {
 			uint32_t token[TD_SEQ_ROOM]; /* then its code */
 		} out;
 	} s;
+	uint8_t diff[TD_PAGE]; /* the page of differences, if one is made */
 };
 _Static_assert(sizeof(struct work) <= TANDEM_COMPRESS_MEM, "it fits");
 _Static_assert(offsetof(struct work, u.match.lits) >= TD_PAGE, "see codes");
@@ -284,7 +285,7 @@ TD_INLINE void code_seqs(struct work *w, unsigned int n, const uint16_t *enc,
 }
 
 /* the same for n literals, whose lengths are in the low 4 bits */
-TD_INLINE void code_lits(struct work *w, unsigned int n, const uint16_t *enc,
+static TD_NOINLINE void code_lits(struct work *w, unsigned int n, const uint16_t *enc,
 			 unsigned int *size)
 {
 	const uint8_t *lits = w->u.match.lits;
@@ -329,7 +330,7 @@ TD_INLINE void put_seqs(const struct work *w, unsigned int n,
  * Writes the literals to 8 streams, literal i to stream i % 8: 5 of each are
  * put together at a time, for all of them at once.
  */
-TD_INLINE void put_lits(const struct work *w, unsigned int n,
+static TD_NOINLINE void put_lits(const struct work *w, unsigned int n,
 			uint8_t *const *begin, uint8_t *const *end)
 {
 	struct streams s[2];
@@ -433,11 +434,12 @@ TD_INLINE uint8_t *put_number(uint8_t *p, int v)
 /* streams can be read up to so many bytes past their ends */
 #define PAST 15U
 
-size_t tandem_compress(void *mem, const void *page, void *block, size_t cap)
+/* returns the size, and writes the block if it is below TD_PAGE and fits */
+static TD_NOINLINE size_t compress_page(struct work *w, const uint8_t *page,
+					uint8_t *dst, size_t cap)
 {
-	struct work *w = mem;
 	const uint8_t *lits = w->u.match.lits;
-	uint8_t *dst = block, *out;
+	uint8_t *out;
 	unsigned int n_lits, n_seqs, lit_set = TD_LIT_RAW, tok_set, i;
 	unsigned int gap0 = 0, gap1 = 0, gap2 = 0, total, seqs_size, lit_size;
 	unsigned int first_pair, large = 0, n_pairs = 0, pair[TD_PAIRS];
@@ -452,7 +454,7 @@ size_t tandem_compress(void *mem, const void *page, void *block, size_t cap)
 	n_seqs = td_match(w->u.match.table, page, &w->s.match, w->u.match.lits,
 			  &n_lits);
 	if (!n_seqs)
-		return 0;
+		return TD_PAGE;
 
 	for (i = 0; i < n_seqs; i += 8U) {
 		td_v8 len, off, token, raw;
@@ -528,7 +530,7 @@ size_t tandem_compress(void *mem, const void *page, void *block, size_t cap)
 	}
 	total = 4U + (unsigned int)(p - sizes) + seqs_size + lit_size;
 	if (total >= TD_PAGE || total > cap)
-		return 0;
+		return total;
 
 	h = n_lits | n_seqs << 12 | large << 22 | tok_set << 23 | lit_set << 27;
 	memcpy(dst, &h, 4);
@@ -562,4 +564,109 @@ size_t tandem_compress(void *mem, const void *page, void *block, size_t cap)
 	if (td_unlikely(gap2))
 		memset(begin[TD_PAIRS - 1U] + size[6], 0, gap2);
 	return total;
+}
+
+TD_INLINE int td_any(td_v32 v)
+{
+#ifdef __AVX2__
+	typedef long long v4 __attribute__((vector_size(32)));
+
+	return !__builtin_ia32_ptestz256((v4)v, (v4)v);
+#else
+	td_words w = (td_words)v;
+
+	return (w[0] | w[1] | w[2] | w[3]) != 0;
+#endif
+}
+
+/* 4 words at so many places are looked at, to choose the stride */
+#define SAMPLES 8U
+#define SAMPLE_STEP (61U * 8U)
+
+/*
+ * Text has no bytes of 0, and most of the words in tables do. So no time is
+ * lost for text: the first bytes are needed at once anyway.
+ */
+TD_INLINE int may_have_tables(const uint8_t *page)
+{
+	const td_v32 *p = (const td_v32 *)page;
+
+	return td_any((td_v32)(p[0] == 0) | (td_v32)(p[1] == 0) |
+		      (td_v32)(p[2] == 0) | (td_v32)(p[3] == 0));
+}
+
+/*
+ * Pages with tables of numbers or addresses that grow by the same amount have
+ * few matches, but the differences of their words have many. Returns how many
+ * words before is best to take away, or 0 for none. A sampled word speaks for a
+ * stride with 5 if its difference is the one of the word before it, too, and is
+ * not 0: then it is for free only there. It speaks against it with 2 if the two
+ * are not the same. That is, 7, 2 and 0, less 2 for all of them.
+ */
+static TD_NOINLINE unsigned int choose_stride(const uint8_t *page)
+{
+	const uint8_t *from = page + 16U * TD_MAX_STRIDE;
+	unsigned int best = 4U * SAMPLES * 2U + 10U, stride = 0, s, i;
+
+	/* the samples are in no order that a CPU would see */
+	for (i = 0; i < TD_PAGE; i += 64U)
+		__builtin_prefetch(page + i);
+	for (s = 1; s <= TD_MAX_STRIDE; s++) {
+		td_words sum = { 0 };
+		unsigned int votes;
+
+#pragma GCC unroll 8
+		for (i = 0; i < SAMPLES; i++) {
+			const uint8_t *p = from + i * SAMPLE_STEP;
+			td_words a = *(const td_words *)p;
+			td_words b = *(const td_words *)(p - 8U * s);
+			td_words c = *(const td_words *)(p - 16U * s);
+			td_words d = a - b;
+
+			sum += (td_words)(d == b - c) &
+			       (7U ^ ((td_words)(a == b) & 5U));
+		}
+		votes = (unsigned int)(sum[0] + sum[1] + sum[2] + sum[3]);
+		if (votes > best) {
+			best = votes;
+			stride = s;
+		}
+	}
+	return stride;
+}
+
+size_t tandem_compress(void *mem, const void *page, void *block, size_t cap)
+{
+	struct work *w = mem;
+	const uint8_t *src = page;
+	uint8_t *dst = block;
+	unsigned int stride = 0, i;
+	size_t size;
+
+	if (may_have_tables(src))
+		stride = choose_stride(src);
+	if (stride) {
+		memcpy(w->diff, src, 8U * TD_MAX_STRIDE);
+		for (i = stride; i < TD_MAX_STRIDE; i++)
+			td_store64(w->diff + 8U * i,
+				   td_load64(src + 8U * i) -
+					   td_load64(src + 8U * (i - stride)));
+		for (i = 8U * TD_MAX_STRIDE; i < TD_PAGE; i += 32U)
+			*(td_words *)(w->diff + i) =
+				*(const td_words *)(src + i) -
+				*(const td_words *)(src + i - 8U * stride);
+		size = compress_page(w, w->diff, dst + TD_DIFF_HEAD,
+				     cap < TD_DIFF_HEAD ? 0 : cap - TD_DIFF_HEAD);
+		size += TD_DIFF_HEAD;
+		if (td_likely(size < TD_PAGE)) {
+			/* not the other way, or the block would depend on cap */
+			if (size > cap)
+				return 0;
+			dst[0] = (uint8_t)stride;
+			dst[1] = dst[2] = 0;
+			return size;
+		}
+	}
+	size = compress_page(w, src, dst, cap);
+	return size < TD_PAGE && size <= cap ? size : 0;
 }

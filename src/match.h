@@ -5,6 +5,8 @@
 #ifndef TANDEM_MATCH_H
 #define TANDEM_MATCH_H
 
+#include <stddef.h>
+
 #include "format.h"
 
 #define TD_HASH_BITS 11U
@@ -13,6 +15,8 @@
 #define TD_LONG_MATCH 20U
 /* so near, the last offset is not compared with others, see td_match_to() */
 #define TD_NEAR 2U
+/* and after so many of them in a row a better offset is looked for */
+#define TD_REPEATS 6U
 /* the fast loop tries up to 29 positions and loads up to 36 bytes from each */
 #define TD_FAST_END (TD_PAGE - 64U)
 /* no match is looked for from here on: 16 literals are copied from a position */
@@ -38,19 +42,12 @@ TD_INLINE uint32_t td_equal32(const uint8_t *a, const uint8_t *b)
 #endif
 }
 
-/* how many bytes at a and b are the same, up to max; fast: 32 can be read */
+/* how many bytes at a and b are the same, up to max */
 TD_INLINE unsigned int td_same(const uint8_t *a, const uint8_t *b,
-			       unsigned int max, int fast)
+			       unsigned int max)
 {
 	unsigned int n = 0;
 
-	if (fast) {
-		uint32_t ne = ~td_equal32(a, b);
-
-		if (td_likely(ne))
-			return (unsigned int)__builtin_ctz(ne);
-		n = 32;
-	}
 	while (n + 32U <= max) {
 		uint32_t ne = ~td_equal32(a + n, b + n);
 
@@ -102,11 +99,10 @@ TD_INLINE uint32_t td_equal_last(const uint8_t *src, unsigned int pos,
 	return m;
 }
 
-TD_INLINE unsigned int td_hash(uint64_t v)
+TD_INLINE size_t td_hash(uint64_t v)
 {
 	/* the low 5 bytes */
-	return (unsigned int)((v << 24) * 0x9e3779b185ebca87ULL >>
-			      (64U - TD_HASH_BITS));
+	return (v << 24) * 0x9e3779b185ebca87ULL >> (64U - TD_HASH_BITS);
 }
 
 struct td_matcher {
@@ -117,11 +113,13 @@ struct td_matcher {
 };
 
 /* a sequence that is not of one token, or that has many literals */
-static TD_NOINLINE unsigned int td_put_long(struct td_seqs *__restrict seqs,
-					    unsigned int n, unsigned int ll,
-					    unsigned int ml, unsigned int off,
-					    uint8_t *lit, const uint8_t *from)
+static TD_NOINLINE uint8_t *td_put_long(struct td_seqs *seqs, uint8_t *seq,
+					unsigned int ll, unsigned int ml,
+					unsigned int off, uint8_t *lit,
+					const uint8_t *from)
 {
+	unsigned int n = (unsigned int)(seq - (uint8_t *)seqs->len) / 4U;
+
 	memcpy(lit, from, ll);
 	for (; ll > TD_LL_MAX; ll -= TD_LL_MAX)
 		n = td_seq(seqs, n, TD_LL_MAX, 0, 0);
@@ -135,7 +133,7 @@ static TD_NOINLINE unsigned int td_put_long(struct td_seqs *__restrict seqs,
 		off = 0;
 	}
 	n = td_seq(seqs, n, ll, ml, off);
-	return n;
+	return (uint8_t *)&seqs->len[n];
 }
 
 /*
@@ -145,7 +143,8 @@ static TD_NOINLINE unsigned int td_put_long(struct td_seqs *__restrict seqs,
  * memory pages most matches are like that, and so they take no branch that is
  * hard to predict. Before one further on, a table of the last position of each
  * hash is searched for a match, but one shorter than TD_LONG_MATCH and right
- * before it is left for it. A match from the table grows backward into the
+ * before it is left for it. This is also done after TD_REPEATS matches in a
+ * row without it, or a poor offset could stay for a whole page. A match from the table grows backward into the
  * literals before it.
  *
  * There are never more than TD_MAX_SEQS: each takes 4 bytes of the page or more,
@@ -154,37 +153,46 @@ static TD_NOINLINE unsigned int td_put_long(struct td_seqs *__restrict seqs,
 TD_INLINE void td_match_to(struct td_matcher *s, unsigned int end, int fast,
 			   uint16_t *__restrict table,
 			   const uint8_t *__restrict src,
-			   struct td_seqs *__restrict seqs)
+			   struct td_seqs *seqs)
 {
-	unsigned int pos = s->pos, anchor = s->anchor, n = s->n;
+	size_t pos = s->pos;
+	unsigned int anchor = s->anchor;
+	/* of the next sequence: one address, not a base and a number */
+	uint8_t *seq = (uint8_t *)&seqs->len[s->n];
 	/* where src would be the last offset further on: one step less to the
 	 * next match, and each of them waits for the one before */
 	uintptr_t moved = (uintptr_t)src - s->last;
 	uint8_t *lit = s->lit;
+	/* the last offset is not taken unseen from this sequence on */
+	uint8_t *search = seq + 4U * TD_REPEATS;
 
 	while (td_likely(pos < end)) {
-		uint32_t same, run;
-		unsigned int len, ll, off = 0, near, stop, from, none = 29;
+		uint32_t same, run, stopped;
+		size_t base = pos, stop, from;
+		unsigned int len, ll, off = 0, near, none = 29;
 		uint64_t v;
 
 		if (fast) {
 			same = td_equal32(src + pos,
 					  (const uint8_t *)(moved + pos));
 		} else {
-			same = td_equal_last(src, pos,
+			same = td_equal_last(src, (unsigned int)pos,
 					     (unsigned int)((uintptr_t)src -
 							    moved));
-			none = end - pos < none ? end - pos : none;
+			none = end - (unsigned int)pos < none ? end - (unsigned int)pos : none;
 		}
 		run = same & same >> 1;
 		run &= run >> 2;
 		/* none if there is not one in the positions that are seen whole */
 		near = (unsigned int)__builtin_ctz(run | 1U << none);
 		stop = pos + near;
-		if (td_likely(near <= TD_NEAR && (fast || near != none)))
+		if (td_likely(near <= TD_NEAR && (fast || near != none)) &&
+		    td_likely(seq < search))
 			goto repeat;
+		search = seq + 4U * TD_REPEATS;
 		for (;;) {
-			unsigned int h, back;
+			unsigned int back;
+			size_t h;
 
 			v = td_load64(src + pos);
 			h = td_hash(v);
@@ -197,14 +205,36 @@ TD_INLINE void td_match_to(struct td_matcher *s, unsigned int end, int fast,
 					goto next;
 				goto repeat;
 			}
-			len = 4U + td_same(src + pos + 4U, src + from + 4U,
-					   TD_PAGE - pos - 4U, fast);
-			if (pos + 1U == stop && near != none &&
-			    len < TD_LONG_MATCH)
-				goto repeat;
+			if (fast) {
+				uint32_t eq = td_equal32(src + pos + 4U,
+							 src + from + 4U);
+
+				if (td_likely(~eq))
+					len = 4U + (unsigned int)
+						__builtin_ctz(~eq);
+				else
+					len = 36U + td_same(src + pos + 36U,
+							    src + from + 36U,
+							    TD_PAGE - (unsigned int)pos - 36U);
+				if (pos + 1U == stop && near != none &&
+				    len < TD_LONG_MATCH)
+					goto repeat;
+				same = eq;
+				base = pos + 4U;
+				stopped = ~eq & (eq + 1U);
+				run = eq & eq >> 1;
+				run &= run >> 2;
+			} else {
+				len = 4U + td_same(src + pos + 4U,
+						   src + from + 4U,
+						   TD_PAGE - (unsigned int)pos - 4U);
+				if (pos + 1U == stop && near != none &&
+				    len < TD_LONG_MATCH)
+					goto repeat;
+			}
 			back = 0;
-			off = pos - from;
-			ll = pos - anchor;
+			off = (unsigned int)(pos - from);
+			ll = (unsigned int)pos - anchor;
 			if (td_likely(from >= 8U)) {
 				uint64_t x = td_load64(src + pos - 8U) ^
 					     td_load64(src + from - 8U);
@@ -225,37 +255,62 @@ repeat:
 		 * to same carries to where the match ends. This does not wait
 		 * for near, and the next match waits for this.
 		 */
-		ll = stop - anchor;
-		same = (same + (run & -run)) & ~same;
-		if (td_likely(same)) {
-			len = (unsigned int)__builtin_ctz(same);
-			pos = stop - near + len;
+		ll = (unsigned int)stop - anchor;
+		stopped = (same + (run & -run)) & ~same;
+		if (td_likely(stopped)) {
+			pos = base + (unsigned int)__builtin_ctz(stopped);
 		} else {
-			pos = stop - near + 32U;
+			pos = base + 32U;
 			pos += td_same(src + pos, (const uint8_t *)(moved + pos),
-				       TD_PAGE - pos, 0);
+				       TD_PAGE - (unsigned int)pos);
 		}
-		len = pos - stop;
+		len = (unsigned int)(pos - stop);
 put:
 		if (td_likely(ll <= (fast ? 32U : 16U) && len <= TD_ML_MAX)) {
 			memcpy(lit, src + anchor, fast ? 32U : 16U);
-			n = td_seq(seqs, n, ll, len, off);
+			uint32_t both = ll | len << 16;
+
+			memcpy(seq, &both, 4);
+			memcpy(seq + offsetof(struct td_seqs, off), &off, 4);
+			seq += 4;
 		} else {
-			n = td_put_long(seqs, n, ll, len, off, lit,
-					src + anchor);
+			seq = td_put_long(seqs, seq, ll, len, off, lit,
+					  src + anchor);
 		}
 		lit += ll;
-		anchor = pos;
-		if (td_likely(pos < end))
-			table[td_hash(td_load64(src + pos - 2U))] =
-				(uint16_t)(pos - 2U);
+		anchor = (unsigned int)pos;
+		if (td_unlikely(pos >= end))
+			break;
+		table[td_hash(td_load64(src + pos - 2U))] = (uint16_t)(pos - 2U);
+		if (fast) {
+			/*
+			 * One more in the bytes that were compared? Then the next
+			 * match does not have to wait for a load.
+			 */
+			run &= -stopped;
+			if ((run & ((stopped << 3) - stopped)) &&
+			    td_likely(seq < search)) {
+				stop = base + (unsigned int)__builtin_ctz(run);
+				off = 0;
+				goto repeat;
+			}
+		}
 next:;
 	}
-	s->pos = pos;
+	s->pos = (unsigned int)pos;
 	s->anchor = anchor;
 	s->last = (unsigned int)((uintptr_t)src - moved);
-	s->n = n;
+	s->n = (unsigned int)(seq - (uint8_t *)seqs->len) / 4U;
 	s->lit = lit;
+}
+
+/* most of the page; on its own, as then the loop has all of the registers */
+static TD_NOINLINE void td_match_fast(struct td_matcher *s,
+				      uint16_t *__restrict table,
+				      const uint8_t *__restrict src,
+				      struct td_seqs *__restrict seqs)
+{
+	td_match_to(s, TD_FAST_END, 1, table, src, seqs);
 }
 
 /*
@@ -270,7 +325,7 @@ TD_INLINE unsigned int td_match(uint16_t *__restrict table,
 	struct td_matcher s = { 1, 0, 1, 0, lits };
 
 	memset(table, 0, sizeof(*table) << TD_HASH_BITS);
-	td_match_to(&s, TD_FAST_END, 1, table, src, seqs);
+	td_match_fast(&s, table, src, seqs);
 	td_match_to(&s, TD_LAST_END, 0, table, src, seqs);
 	memcpy(s.lit, src + s.anchor, TD_PAGE - s.anchor);
 	*n_lits = (unsigned int)(s.lit - lits) + TD_PAGE - s.anchor;

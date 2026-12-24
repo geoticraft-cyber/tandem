@@ -61,6 +61,14 @@
 #define TD_SEQ_STREAMS 4U
 #define TD_PAIRS 4U
 #define TD_LIT_STREAMS (2U * TD_PAIRS)
+/*
+ * A page of differences: from each 8 bytes the ones up to TD_MAX_STRIDE before
+ * are taken away. Its block has 3 bytes in front, how many before and two of 0,
+ * which no other block has, as that would be one of no sequences.
+ */
+#define TD_WORDS (TD_PAGE / 8U)
+#define TD_MAX_STRIDE 8U
+#define TD_DIFF_HEAD 3U
 #define TD_CODED_MIN 64U /* fewer literals are always raw */
 
 /*
@@ -126,6 +134,9 @@ TD_INLINE void td_store64(uint8_t *p, uint64_t v)
 }
 
 typedef uint32_t td_v8 __attribute__((vector_size(32)));
+/* 4 words of a page */
+typedef uint64_t td_words
+	__attribute__((vector_size(32), aligned(1), may_alias));
 typedef int32_t td_v8s __attribute__((vector_size(32)));
 
 /*

@@ -27,7 +27,7 @@ static void make_page(unsigned char *p, uint32_t k)
 
 	rnd_state = (k + 1ULL) * 0x9e3779b97f4a7c15ULL;
 	memset(p, 0, 4096);
-	switch (k % 10) {
+	switch (k % 11) {
 	case 0: /* one run after so many other bytes: all literal and match lengths */
 		n = k / 10 % 4096;
 		for (i = 0; i < n; i++)
@@ -86,6 +86,24 @@ static void make_page(unsigned char *p, uint32_t k)
 		if (rnd(2))
 			memset(p + n, 255, 4096 - n);
 		break;
+	case 9: { /* tables of numbers that grow, and some that do not */
+		uint64_t v[8], add[8], x;
+		uint32_t s = 1 + rnd(8), odd = rnd(3) ? 0 : 1 + rnd(200);
+
+		for (i = 0; i < s; i++) {
+			v[i] = rnd(1U << rnd(31));
+			v[i] <<= rnd(33);
+			add[i] = rnd(4) ? rnd(1U << rnd(12)) : 0;
+		}
+		for (i = 0; i < 512; i++) {
+			x = v[i % s] += odd && !rnd(odd) ? rnd(1U << 30) : add[i % s];
+			memcpy(p + 8 * i, &x, 8);
+		}
+		n = rnd(4) ? 0 : rnd(4096);
+		for (i = 0; i < n; i++)
+			p[i] = (unsigned char)rnd(256);
+		break;
+	}
 	default: /* records with changes */
 		n = 8 * (1 + rnd(40));
 		for (i = 0; i < 4096; i++)

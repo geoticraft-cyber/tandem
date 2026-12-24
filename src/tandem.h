@@ -15,7 +15,7 @@ extern "C" {
 /* no block is larger; a page that would be is not compressible */
 #define TANDEM_BOUND 4096
 /* bytes of scratch memory for each function, 64-byte aligned, any content */
-#define TANDEM_COMPRESS_MEM 16576
+#define TANDEM_COMPRESS_MEM 20672
 #define TANDEM_DECOMPRESS_MEM 6336
 
 /*

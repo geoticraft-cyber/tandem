@@ -11,6 +11,16 @@ A block is one page of 4096 bytes. All numbers are little endian. `src/format.h`
 
 A page that would not be smaller than 4096 bytes has no block.
 
+## Pages of differences
+
+Tables of addresses or numbers that grow by the same amount have few matches, but the differences of their words have
+many. So a block can be of such a page: of each 8 bytes, as a number, the ones `stride` words before are taken away, but
+not from the first `stride` words. The block then has 3 more bytes in front: the stride, 1 to 8, and two of 0. No other
+block starts like that, as its header would say that there are no sequences.
+
+The compressor compares 32 words of the page with the ones before them, for each stride, and does not try both ways. Pages
+without a byte of 0 in the first 128 are taken for text, and not looked at.
+
 ## Sizes
 
 The parts of a page are mostly about as large as one would think, so only the differences are stored. A number is 1 byte
@@ -76,11 +86,12 @@ One of 31 tables of codes with at most 10 bits, for the whole page.
   needed read from a spare buffer, so they never wait for bytes that were only just written.
 - **Compression** compares 32 bytes at the last offset once after each match, which tells where the next match at that
   offset starts and ends. If it starts at most 2 bytes on it is taken without a look at the hash table, and in memory
-  most are like that. Tokens are computed for 8 sequences at a time, and streams are written 4 at a time.
+  most are like that. The next match is often in the same 32 bytes, and then does not even need another compare. After 6
+  matches in a row the hash table is tried anyway, as there may be a better offset. Tokens are computed for 8 sequences at a time, and streams are written 4 at a time.
 
 ## Why it needs little memory
 
-The compressor uses each piece of its memory for more than one step. The codes of the literals go over the hash table and
+The compressor uses each piece of its memory for more than one step, but for the 4 KiB of a page of differences. The codes of the literals go over the hash table and
 over the literals that are already looked up, and tokens and raw bits go over the sequences they come from. The streams are
 written right into the block: their sizes are added up before. The two of a pair write over each other's end where they
 meet, so their last 8 bytes are written again when all are done. The decompressor takes at most 256 sequences through all
