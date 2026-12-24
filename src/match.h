@@ -1,0 +1,265 @@
+/*
+ * The matcher: a page to a list of sequences and its literals. It is on its own
+ * so that the table trainer counts what the compressor writes.
+ */
+#ifndef TANDEM_MATCH_H
+#define TANDEM_MATCH_H
+
+#include "format.h"
+
+#define TD_HASH_BITS 11U
+#define TD_LIT_ROOM (TD_PAGE + 64U)
+/* a match at least this long is taken at once, see td_match() */
+#define TD_LONG_MATCH 20U
+/* so near, the last offset is not compared with others, see td_match_to() */
+#define TD_NEAR 2U
+/* the fast loop tries up to 29 positions and loads up to 36 bytes from each */
+#define TD_FAST_END (TD_PAGE - 64U)
+/* no match is looked for from here on: 16 literals are copied from a position */
+#define TD_LAST_END (TD_PAGE - 16U)
+
+typedef uint8_t td_v32 __attribute__((vector_size(32), aligned(1), may_alias));
+
+/* bit i: are bytes i of a and b the same? */
+TD_INLINE uint32_t td_equal32(const uint8_t *a, const uint8_t *b)
+{
+#ifdef __AVX2__
+	typedef char v __attribute__((vector_size(32)));
+
+	return (uint32_t)__builtin_ia32_pmovmskb256(
+		(v)(*(const td_v32 *)a == *(const td_v32 *)b));
+#else
+	uint32_t m = 0;
+	unsigned int i;
+
+	for (i = 0; i < 32U; i++)
+		m |= (uint32_t)(a[i] == b[i]) << i;
+	return m;
+#endif
+}
+
+/* how many bytes at a and b are the same, up to max; fast: 32 can be read */
+TD_INLINE unsigned int td_same(const uint8_t *a, const uint8_t *b,
+			       unsigned int max, int fast)
+{
+	unsigned int n = 0;
+
+	if (fast) {
+		uint32_t ne = ~td_equal32(a, b);
+
+		if (td_likely(ne))
+			return (unsigned int)__builtin_ctz(ne);
+		n = 32;
+	}
+	while (n + 32U <= max) {
+		uint32_t ne = ~td_equal32(a + n, b + n);
+
+		if (ne)
+			return n + (unsigned int)__builtin_ctz(ne);
+		n += 32U;
+	}
+	while (n < max && a[n] == b[n])
+		n++;
+	return n;
+}
+
+struct td_seqs { /* and room for whole vectors after the last */
+	uint16_t ll[TD_MAX_SEQS + 9U];
+	uint16_t ml[TD_MAX_SEQS + 9U];
+	uint16_t off[TD_MAX_SEQS + 9U]; /* 0: the one of the last match */
+};
+
+/* the same for the offset last at pos, with bits of 0 past the page's end */
+TD_INLINE uint32_t td_equal_last(const uint8_t *src, unsigned int pos,
+				 unsigned int last)
+{
+	uint32_t m = 0;
+	unsigned int i;
+
+	if (pos <= TD_PAGE - 32U)
+		return td_equal32(src + pos, src + pos - last);
+	if (last <= TD_PAGE - 32U)
+		return td_equal32(src + TD_PAGE - 32, src + TD_PAGE - 32 - last) >>
+		       (pos - (TD_PAGE - 32U));
+	for (i = 0; pos + i < TD_PAGE; i++)
+		m |= (uint32_t)(src[pos + i] == src[pos + i - last]) << i;
+	return m;
+}
+
+TD_INLINE unsigned int td_hash(uint64_t v)
+{
+	/* the low 5 bytes */
+	return (unsigned int)((v << 24) * 0x9e3779b185ebca87ULL >>
+			      (64U - TD_HASH_BITS));
+}
+
+struct td_matcher {
+	unsigned int pos, anchor; /* where to go on, and the first literal */
+	unsigned int last; /* the last offset */
+	unsigned int n; /* sequences */
+	uint8_t *lit;
+};
+
+/* a sequence that is not of one token, or that has more than 16 literals */
+static TD_NOINLINE unsigned int td_put_long(struct td_seqs *__restrict seqs,
+					    unsigned int n, unsigned int ll,
+					    unsigned int ml, unsigned int off,
+					    uint8_t *lit, const uint8_t *from)
+{
+	memcpy(lit, from, ll);
+	for (; ll > TD_LL_MAX; ll -= TD_LL_MAX) {
+		seqs->ll[n] = TD_LL_MAX;
+		seqs->ml[n] = 0;
+		seqs->off[n++] = 0;
+	}
+	seqs->ll[n] = (uint16_t)ll;
+	seqs->off[n] = (uint16_t)off;
+	while (ml > TD_ML_MAX) {
+		/* at least 4 are left for the next one */
+		unsigned int part = ml - 4U < TD_ML_MAX ? ml - 4U : TD_ML_MAX;
+
+		seqs->ml[n++] = (uint16_t)part;
+		ml -= part;
+		seqs->ll[n] = 0;
+		seqs->off[n] = 0;
+	}
+	seqs->ml[n++] = (uint16_t)ml;
+	return n;
+}
+
+/*
+ * Matches from s->pos up to end. Greedy. After each match one compare of 32
+ * bytes says where the last offset matches next, and how long. If that is at
+ * most TD_NEAR bytes on, it is the next match, and nothing else is tried: in
+ * memory pages most matches are like that, and so they take no branch that is
+ * hard to predict. Before one further on, a table of the last position of each
+ * hash is searched for a match, but one shorter than TD_LONG_MATCH and right
+ * before it is left for it. A match from the table grows backward into the
+ * literals before it.
+ *
+ * There are never more than TD_MAX_SEQS: each takes 4 bytes of the page or more,
+ * and the first one also a literal.
+ */
+TD_INLINE void td_match_to(struct td_matcher *s, unsigned int end, int fast,
+			   uint16_t *__restrict table,
+			   const uint8_t *__restrict src,
+			   struct td_seqs *__restrict seqs)
+{
+	unsigned int pos = s->pos, anchor = s->anchor, last = s->last, n = s->n;
+	uint8_t *lit = s->lit;
+
+	while (td_likely(pos < end)) {
+		uint32_t same, run;
+		unsigned int len, ll, off = 0, near, stop, from, none = 29;
+		uint64_t v;
+
+		if (fast) {
+			same = td_equal32(src + pos, src + pos - last);
+		} else {
+			same = td_equal_last(src, pos, last);
+			none = end - pos < none ? end - pos : none;
+		}
+		run = same & same >> 1;
+		run &= run >> 2;
+		/* none if there is not one in the positions that are seen whole */
+		near = (unsigned int)__builtin_ctz(run | 1U << none);
+		stop = pos + near;
+		if (td_likely(near <= TD_NEAR && (fast || near != none)))
+			goto repeat;
+		for (;;) {
+			unsigned int h, back;
+
+			v = td_load64(src + pos);
+			h = td_hash(v);
+			from = table[h];
+			table[h] = (uint16_t)pos;
+			if (td_load32(src + from) != (uint32_t)v) {
+				if (td_likely(++pos != stop))
+					continue;
+				if (near == none)
+					goto next;
+				goto repeat;
+			}
+			len = 4U + td_same(src + pos + 4U, src + from + 4U,
+					   TD_PAGE - pos - 4U, fast);
+			if (pos + 1U == stop && near != none &&
+			    len < TD_LONG_MATCH)
+				goto repeat;
+			back = 0;
+			off = pos - from;
+			ll = pos - anchor;
+			if (td_likely(from >= 8U)) {
+				uint64_t x = td_load64(src + pos - 8U) ^
+					     td_load64(src + from - 8U);
+
+				back = x ? (unsigned int)__builtin_clzll(x) >> 3 :
+					   8U;
+				back = back < ll ? back : ll;
+			}
+			pos += len;
+			ll -= back;
+			len += back;
+			last = off;
+			goto put;
+		}
+repeat:
+		/*
+		 * The lowest bit of run is where the match starts. To add it
+		 * to same carries to where the match ends. This does not wait
+		 * for near, and the next match waits for this.
+		 */
+		ll = stop - anchor;
+		same = (same + (run & -run)) & ~same;
+		if (td_likely(same)) {
+			len = (unsigned int)__builtin_ctz(same);
+			pos = stop - near + len;
+		} else {
+			pos = stop - near + 32U;
+			pos += td_same(src + pos, src + pos - last,
+				       TD_PAGE - pos, 0);
+		}
+		len = pos - stop;
+put:
+		if (td_likely(ll <= 16U && len <= TD_ML_MAX)) {
+			memcpy(lit, src + anchor, 16);
+			seqs->ll[n] = (uint16_t)ll;
+			seqs->ml[n] = (uint16_t)len;
+			seqs->off[n++] = (uint16_t)off;
+		} else {
+			n = td_put_long(seqs, n, ll, len, off, lit,
+					src + anchor);
+		}
+		lit += ll;
+		anchor = pos;
+		if (td_likely(pos < end))
+			table[td_hash(td_load64(src + pos - 2U))] =
+				(uint16_t)(pos - 2U);
+next:;
+	}
+	s->pos = pos;
+	s->anchor = anchor;
+	s->last = last;
+	s->n = n;
+	s->lit = lit;
+}
+
+/*
+ * A page to sequences and the literals of all of them, and then the ones after
+ * the last sequence, *n_lits together. Returns the number of sequences.
+ */
+TD_INLINE unsigned int td_match(uint16_t *__restrict table,
+				const uint8_t *__restrict src,
+				struct td_seqs *__restrict seqs,
+				uint8_t *__restrict lits, unsigned int *n_lits)
+{
+	struct td_matcher s = { 1, 0, 1, 0, lits };
+
+	memset(table, 0, sizeof(*table) << TD_HASH_BITS);
+	td_match_to(&s, TD_FAST_END, 1, table, src, seqs);
+	td_match_to(&s, TD_LAST_END, 0, table, src, seqs);
+	memcpy(s.lit, src + s.anchor, TD_PAGE - s.anchor);
+	*n_lits = (unsigned int)(s.lit - lits) + TD_PAGE - s.anchor;
+	return s.n;
+}
+
+#endif
