@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only OR MIT
 /*
  * change SECONDS: the matcher on pages that change right before it reads them,
  * as another thread could do it, but at the worst times and always the same:

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only OR MIT
 // tandem-train: counts the tokens and literals of page files, groups the pages by k-means into the format's
 // table sets, builds length-limited prefix codes and writes them as C. usage: tandem-train out.c pages...
 #include <algorithm>
@@ -228,7 +229,7 @@ int main(int argc, char** argv) {
     }
     FILE* f = fopen(argv[1], "w");
     if (!f) { perror(argv[1]); return 1; }
-    fprintf(f, "/* Written by tandem-train. Do not edit. */\n#include \"format.h\"\n\n"
+    fprintf(f, "// SPDX-License-Identifier: GPL-2.0-only OR MIT\n/* Written by tandem-train. Do not edit. */\n#include \"format.h\"\n\n"
                "const struct td_tables td_tables __attribute__((aligned(64))) = {\n.token_dec = {\n");
     for (auto& x : t.token_dec) print(f, x, 1U << TD_TOKEN_BITS);
     fprintf(f, "},\n.lit_dec = {\n");

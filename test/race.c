@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only OR MIT
 /*
  * race SECONDS: compresses pages and decompresses blocks that another thread
  * writes to all the time, as can happen to memory that is swapped out while it

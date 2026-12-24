@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only OR MIT
 /*
  * fuzz SEED SECONDS [FILE...]: decompresses damaged blocks, of pages of the
  * files or of pages that it makes, in buffers of exact size. Each twice, with

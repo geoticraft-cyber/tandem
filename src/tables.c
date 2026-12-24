@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only OR MIT
 /* Written by tandem-train. Do not edit. */
 #include "format.h"
 

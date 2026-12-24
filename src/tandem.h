@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only OR MIT */
 /*
  * tandem: a codec for single 4 KiB memory pages.
  */

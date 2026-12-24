@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only OR MIT */
 /* test pages of many kinds: what a page of memory can look like, and the edges of the format */
 #ifndef PAGES_H
 #define PAGES_H

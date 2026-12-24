@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only OR MIT
 /*
  * The decompressor, in steps that each do one thing for the whole page: the
  * literals into the scratch memory, the sequences from their streams, their

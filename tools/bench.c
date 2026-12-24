@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only OR MIT
 /*
  * bench FILE...: size and time for the pages of files, e.g. of a dump of
  * memory. Goes through 64 pages at a time, and takes the fastest of the passes

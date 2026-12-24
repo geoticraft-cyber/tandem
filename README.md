@@ -85,6 +85,10 @@ change at the worst times. `build/roundtrip` and `build/fuzz` also take files of
 
 [docs/format.md](docs/format.md) describes the format and why it is fast.
 
-## License
+## License and authors
 
-None has been chosen yet, so all rights are reserved.
+[GPL-2.0-only](LICENSE-GPL-2.0) or [MIT](LICENSE-MIT), whichever you prefer: the first is the license of the Linux
+kernel, and with the second it can be part of about everything else.
+
+The lead developer is the owner of this repository. Claude Opus 5.6, an AI model by Anthropic, is co-developer and wrote
+much of the code.

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only OR MIT */
 /*
  * The matcher: a page to a list of sequences and its literals. It is on its own
  * so that the table trainer counts what the compressor writes.

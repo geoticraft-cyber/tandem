@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only OR MIT
 /*
  * roundtrip [FILE...]: compresses and decompresses every page of the files, or
  * without one pages that it makes, in buffers of exact size. The hash of all

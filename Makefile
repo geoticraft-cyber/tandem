@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-only OR MIT
 CC ?= gcc
 CXX ?= g++
 # every x86 CPU with AVX2, which is needed

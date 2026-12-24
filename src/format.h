@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only OR MIT */
 /*
  * The tandem block format, shared by the compressor, the decompressor and the
  * table trainer. docs/format.md describes it in words.
