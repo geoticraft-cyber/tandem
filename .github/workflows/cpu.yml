@@ -1,0 +1,23 @@
+name: cpu
+on:
+  push:
+    branches: [cpu-test]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-22.04]
+        n: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4
+      - run: git clone -q https://github.com/martinus/seqlz ../seqlz && git -C ../seqlz checkout -q 3f4bbcb
+      - run: sudo sysctl -w kernel.yama.ptrace_scope=0
+      - run: |
+          bash tools/compare/run.sh ../seqlz | tee out.txt
+          echo "::notice title=result::$(sed 's/%/%25/g' out.txt | sed -z 's/\n/%0A/g')"
+      - run: make -j4 all test
