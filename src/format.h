@@ -2,11 +2,9 @@
  * The tandem block format, shared by the compressor, the decompressor and the
  * table trainer. docs/format.md describes it in words.
  *
- *   header    u32: literals (12 bits), sequences (10), wide sizes (1),
+ *   header    u32: literals (12 bits), sequences (10), large differences (1),
  *             token table (4), literal table (5), TD_LIT_RAW if there is none
- *   sizes     u8, or u16 if one of them needs it: of the first pair of
- *             sequence streams, and of the 4 pairs of literal streams if the
- *             literals are coded
+ *   sizes     only what is not as expected, see below
  *   sequences 2 pairs of streams
  *   literals  4 pairs of streams, or as they are
  *
@@ -14,6 +12,13 @@
  * backward from its end. Number i of the sequences is in stream i % 4, and
  * number i of the literals in stream i % 8. The literals that no sequence takes
  * are the end of the page.
+ *
+ * The sizes are numbers of 1 byte, or of 3 if they do not fit: -128 and then 2
+ * bytes. If the literals are coded, the first is their size less td_expected().
+ * The sequences have the rest of the block. Then there is the size of the first
+ * pair of sequence streams less half of all, and for coded literals, those of
+ * the first 3 of the 4 pairs less a quarter of all. These 4 are half a byte
+ * each, plus 8, if the header does not say that they are large.
  */
 #ifndef TANDEM_FORMAT_H
 #define TANDEM_FORMAT_H
@@ -80,6 +85,7 @@ struct td_tables {
 	uint8_t token_cost[TD_TOKENS][TD_TOKEN_SETS];
 	uint16_t lit_enc[TD_LIT_SETS][256]; /* code << 4 | its length */
 	uint8_t lit_cost[256][TD_LIT_SETS];
+	uint8_t lit_mean[TD_LIT_SETS]; /* 1/32 bits of a literal, about */
 };
 extern const struct td_tables td_tables;
 
@@ -91,6 +97,12 @@ extern const struct td_tables td_tables;
 #if __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
 #error "tandem is written for little endian CPUs"
 #endif
+
+/* the bytes that n literals of a table will take, about */
+TD_INLINE unsigned int td_expected(unsigned int n, unsigned int set)
+{
+	return n * td_tables.lit_mean[set] >> 8;
+}
 
 TD_INLINE uint64_t td_load64(const uint8_t *p)
 {

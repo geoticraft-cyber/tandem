@@ -11,8 +11,8 @@
 /* no block is larger; a page that would be is not compressible */
 #define TANDEM_BOUND 4096
 /* bytes of scratch memory for each function, 64-byte aligned, any content */
-#define TANDEM_COMPRESS_MEM 45056
-#define TANDEM_DECOMPRESS_MEM 12544
+#define TANDEM_COMPRESS_MEM 16576
+#define TANDEM_DECOMPRESS_MEM 6336
 
 /*
  * Compresses the page at src into dst, which has room for cap bytes. Returns
@@ -22,7 +22,8 @@ size_t tandem_compress(void *mem, const void *src, void *dst, size_t cap);
 
 /*
  * Decompresses a block of size bytes into the page at dst. Returns 0, or -1 if
- * the block is not valid; it then never reads or writes outside of the buffers.
+ * the block is not valid. It never reads or writes outside of the buffers, but
+ * what is in dst after -1 is not defined.
  */
 int tandem_decompress(void *mem, const void *src, size_t size, void *dst);
 

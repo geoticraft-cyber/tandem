@@ -9,7 +9,7 @@
 #include "../src/tandem.h"
 #include "pages.h"
 
-#define PAGES 40000 /* that it makes */
+#define PAGES 50000 /* that it makes */
 
 int main(int argc, char **argv)
 {

@@ -172,7 +172,7 @@ int main(int argc, char** argv) {
             unsigned nl, n = td_match(table, page, &seqs, lits, &nl);
             std::vector<uint16_t> t(TD_TOKENS), l(256);
             for (unsigned i = 0; i < n; ++i) {
-                td_v8 ll = {seqs.ll[i]}, ml = {seqs.ml[i]}, off = {seqs.off[i]}, token, raw;
+                td_v8 ll = {seqs.len[i].ll}, ml = {seqs.len[i].ml}, off = {seqs.off[i]}, token, raw;
                 td_tokens(ll, ml, off, &token, &raw);
                 t[token[0]]++;
             }
@@ -204,6 +204,9 @@ int main(int argc, char** argv) {
     }
     for (unsigned s = 0; s < TD_LIT_RAW; ++s) {
         auto c = codes(L[s]);
+        double mean = 0;
+        for (unsigned l : L[s]) mean += l * std::pow(0.5, l);
+        t.lit_mean[s] = uint8_t(std::min(255L, std::lround(mean * 32)));
         for (unsigned i = 0; i < 256; ++i) {
             unsigned l = L[s][i];
             t.lit_enc[s][i] = uint16_t(c[i] << 4 | l);
@@ -226,6 +229,8 @@ int main(int argc, char** argv) {
     for (auto& x : t.lit_enc) print(f, x, 256);
     fprintf(f, "},\n.lit_cost = {\n");
     for (auto& x : t.lit_cost) print(f, x, TD_LIT_SETS);
-    fprintf(f, "},\n};\n");
+    fprintf(f, "},\n.lit_mean = ");
+    print(f, t.lit_mean, TD_LIT_SETS);
+    fprintf(f, "};\n");
     return fclose(f) != 0;
 }

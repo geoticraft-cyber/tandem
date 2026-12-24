@@ -5,42 +5,70 @@
 #include "match.h"
 #include "tandem.h"
 
-/* a stream's bytes at most: every 8th literal in 10 bits, and 8 bytes more */
-#define LIT_SLOT (TD_PAGE / TD_LIT_STREAMS * TD_LIT_BITS / 8U + 16U)
-/* a sequence takes at most 23 bits and 25 raw ones */
-#define SEQ_SLOT ((TD_MAX_SEQS + 1U) / TD_SEQ_STREAMS * 6U + 16U)
+/* a page takes few sequences or few literals if its streams are this short */
+#define SHORT_SEQS 32U
+#define SHORT_LITS 256U
+#define SHORT_SLOT 56U
+/* codes are read in whole rounds of 40 */
+#define CODE_ROOM (TD_PAGE + 48U)
 
+/*
+ * Each part takes the place of one that is not needed any more, so that all
+ * of it stays in the first level cache.
+ */
 struct work {
-	uint16_t table[1U << TD_HASH_BITS];
-	struct td_seqs seqs;
-	uint32_t token[TD_MAX_SEQS + 9U];
-	uint32_t raw[TD_MAX_SEQS + 9U];
-	uint8_t lits[TD_LIT_ROOM];
-	uint8_t seq[TD_SEQ_STREAMS][SEQ_SLOT];
-	uint16_t codes[TD_PAGE + 48U];
-	uint8_t slot[TD_LIT_STREAMS][LIT_SLOT];
-	uint8_t after[32]; /* read, but not used */
+	union {
+		struct {
+			uint16_t table[1U << TD_HASH_BITS];
+			uint8_t lits[TD_LIT_ROOM];
+		} match;
+		/* of the literals, from the first on: none is written over */
+		uint16_t codes[CODE_ROOM];
+	} u;
+	union {
+		struct td_seqs match;
+		struct {
+			uint32_t raw[TD_SEQ_ROOM];
+			uint32_t token[TD_SEQ_ROOM]; /* then its code */
+		} out;
+	} s;
 };
 _Static_assert(sizeof(struct work) <= TANDEM_COMPRESS_MEM, "it fits");
+_Static_assert(offsetof(struct work, u.match.lits) >= TD_PAGE, "see codes");
 
 typedef uint8_t v32u8 __attribute__((vector_size(32), aligned(1), may_alias));
 typedef uint16_t v16u16 __attribute__((vector_size(32)));
+typedef uint16_t v16u16u
+	__attribute__((vector_size(32), aligned(2), may_alias));
+typedef uint32_t td_v8u
+	__attribute__((vector_size(32), aligned(4), may_alias));
 typedef uint8_t v16u8 __attribute__((vector_size(16), aligned(1), may_alias));
 typedef uint16_t v8u16 __attribute__((vector_size(16), aligned(2), may_alias));
 
-/* the smallest of n sums, its number in *at */
-TD_INLINE unsigned int smallest(const uint16_t *sums, unsigned int n,
-				unsigned int *at)
+/* the smaller of best and the 8 sums at p, << 8 | its number: first + i * step */
+TD_INLINE unsigned int smallest(unsigned int best, const uint16_t *p,
+				unsigned int first, unsigned int step)
 {
-	unsigned int best = ~0U, i;
+	unsigned int x;
+#ifdef __SSE4_1__
+	typedef short v8 __attribute__((vector_size(16)));
+	typedef uint32_t v4 __attribute__((vector_size(16)));
+	v8 v;
 
-	for (i = 0; i < n; i++) {
-		unsigned int x = (unsigned int)sums[i] << 8 | i;
+	memcpy(&v, p, 16);
+	/* the sum in the low 16 bits, and its number above */
+	x = ((v4)__builtin_ia32_phminposuw128(v))[0];
+	x = (x & 65535U) << 8 | (first + (x >> 16) * step);
+	best = x < best ? x : best;
+#else
+	unsigned int i;
 
+	for (i = 0; i < 8U; i++) {
+		x = (unsigned int)p[i] << 8 | (first + i * step);
 		best = x < best ? x : best;
 	}
-	*at = best & 255U;
-	return best >> 8;
+#endif
+	return best;
 }
 
 /* the literal table with the fewest bits; about how many are returned */
@@ -51,7 +79,7 @@ TD_INLINE unsigned int choose_lit_set(const uint8_t *lits, unsigned int n,
 	const unsigned int step = n >= 512U ? 8U : 4U, all = 24U * step;
 	v16u16 even = { 0 }, odd = { 0 };
 	uint16_t sums[TD_LIT_SETS];
-	unsigned int i = 0, k;
+	unsigned int i = 0, k, best;
 
 #define COST(x) (*(const v32u8 *)td_tables.lit_cost[lits[x]])
 	/* 24 codes of at most 10 bits fit a byte; 4 sums, as each has to wait */
@@ -79,17 +107,14 @@ TD_INLINE unsigned int choose_lit_set(const uint8_t *lits, unsigned int n,
 		odd += (v16u16)a >> 8;
 	}
 #undef COST
-	for (k = 0; k < TD_LIT_SETS / 2U; k++) {
-		sums[2U * k] = even[k];
-		sums[2U * k + 1U] = odd[k];
-	}
-	return smallest(sums, TD_LIT_SETS, set) * (step / 4U);
-}
-
-/* 8 of the 16-bit numbers at p */
-TD_INLINE td_v8 widen(const uint16_t *p)
-{
-	return __builtin_convertvector(*(const v8u16 *)p, td_v8);
+	memcpy(sums, &even, 32);
+	memcpy(sums + 16, &odd, 32);
+	best = smallest(~0U, sums, 0, 2);
+	best = smallest(best, sums + 8, 16, 2);
+	best = smallest(best, sums + 16, 1, 2);
+	best = smallest(best, sums + 24, 17, 2);
+	*set = best & 255U;
+	return (best >> 8) * (step / 4U);
 }
 
 typedef uint64_t v4u64 __attribute__((vector_size(32)));
@@ -121,23 +146,26 @@ TD_INLINE v4u64 swap_odd(v4u64 v)
 }
 
 /*
- * 4 streams that are written together from the low bit, the odd ones backward
- * from the end of their slots.
+ * 4 streams that are written together from the low bit, the odd ones backward.
+ * Each goes to its place in the block, where the two of a pair meet: with the
+ * 8 bytes of a store, one writes over the end of the other. So the last 64 bits
+ * of each are kept, and written again when all are done.
  */
 struct streams {
-	v4u64 acc, used;
+	v4u64 acc, used, last;
 	uint8_t *p[4];
 };
 
-TD_INLINE void start_streams(struct streams *s, uint8_t *slots,
-			     unsigned int slot_size)
+TD_INLINE void start_streams(struct streams *s, uint8_t *const *begin,
+			     uint8_t *const *end)
 {
-	unsigned int k;
-
 	s->acc = (v4u64){ 0 };
 	s->used = (v4u64){ 0 };
-	for (k = 0; k < 4U; k++)
-		s->p[k] = slots + k * slot_size + (k & 1U ? slot_size - 8U : 0U);
+	s->last = (v4u64){ 0 };
+	s->p[0] = begin[0];
+	s->p[1] = end[0] - 8;
+	s->p[2] = begin[1];
+	s->p[3] = end[1] - 8;
 }
 
 /* writes the low n bits of v, 56 at most, and none above them are set */
@@ -146,6 +174,7 @@ TD_INLINE void put(struct streams *s, v4u64 v, v4u64 n)
 	uint64_t out[4], bytes[4];
 	unsigned int k;
 
+	s->last = s->last >> n | v << 1 << (63U - n);
 	s->acc |= v << s->used;
 	s->used += n;
 	v = swap_odd(s->acc);
@@ -164,18 +193,39 @@ TD_INLINE void put(struct streams *s, v4u64 v, v4u64 n)
 	}
 }
 
-/* the sizes; the bits of an unfinished byte were written, too */
-TD_INLINE void end_streams(const struct streams *s, const uint8_t *slots,
-			   unsigned int slot_size, uint16_t *size)
+/* writes the last 8 bytes of each stream again; none is shorter */
+TD_INLINE void end_streams(const struct streams *s)
 {
+	uint64_t out[4], part[4];
+	v4u64 v = swap_odd(s->last >> (-s->used & 7U));
 	unsigned int k;
 
+	memcpy(out, &v, 32);
+	memcpy(part, &s->used, 32);
 	for (k = 0; k < 4U; k++) {
-		const uint8_t *slot = slots + k * slot_size;
-		size_t done = k & 1U ? (size_t)(slot + slot_size - 8U - s->p[k]) :
-				       (size_t)(s->p[k] - slot);
+		/* the last byte, or the one after it */
+		if (k & 1U)
+			td_store64(s->p[k] + 8 - (part[k] != 0U), out[k]);
+		else
+			td_store64(s->p[k] - 8 + (part[k] != 0U), out[k]);
+	}
+}
 
-		size[k] = (uint16_t)(done + (s->used[k] != 0U));
+/* n bits of v to bit *pos of a stream, a byte at a time */
+static TD_NOINLINE void put_slowly(uint8_t *begin, uint8_t *end, int backward,
+				   unsigned int *pos, uint64_t v,
+				   unsigned int n)
+{
+	while (n) {
+		unsigned int at = *pos & 7U, some = 8U - at < n ? 8U - at : n;
+		uint8_t *p = backward ? end - 1 - (*pos >> 3) :
+					begin + (*pos >> 3);
+		uint8_t bits = (uint8_t)((v & ((1U << some) - 1U)) << at);
+
+		*p = at ? *p | bits : bits;
+		v >>= some;
+		n -= some;
+		*pos += some;
 	}
 }
 
@@ -203,17 +253,17 @@ TD_INLINE int any_above(v4u64 v, long long max)
 #endif
 }
 
-/* writes the sequences to 4 streams, number i to stream i % 4 */
-TD_INLINE void put_seqs(struct work *w, unsigned int n, const uint16_t *enc,
-			uint16_t *size)
+/* tokens to codes, with their lengths in the low 5 bits; the bytes of each stream */
+TD_INLINE void code_seqs(struct work *w, unsigned int n, const uint16_t *enc,
+			 unsigned int *size)
 {
-	struct streams s;
-	uint32_t *codes = w->token;
+	uint32_t *codes = w->s.out.token;
 	const unsigned int escape = enc[TD_TOKENS];
 	const unsigned int raw_at = 5U + (escape & 31U);
+	td_v8 sum = { 0 };
 	unsigned int i;
 
-	/* tokens to codes, with their lengths in the low 5 bits */
+#pragma GCC unroll 4
 	for (i = 0; i < n; i++) {
 		unsigned int e = enc[codes[i]];
 
@@ -223,12 +273,44 @@ TD_INLINE void put_seqs(struct work *w, unsigned int n, const uint16_t *enc,
 	}
 	/* sequences of no bits, to the end of the last round */
 	memset(codes + n, 0, 32);
-	memset(w->raw + n, 0, 32);
+	memset(w->s.out.raw + n, 0, 32);
+	for (i = 0; i < n; i += 8U)
+		sum += (*(const td_v8u *)(codes + i) & 31U) +
+		       (*(const td_v8u *)(w->s.out.raw + i) & 31U);
+	for (i = 0; i < TD_SEQ_STREAMS; i++)
+		size[i] = (sum[i] + sum[i + 4U] + 7U) >> 3;
+}
 
-	start_streams(&s, w->seq[0], SEQ_SLOT);
+/* the same for n literals, whose lengths are in the low 4 bits */
+TD_INLINE void code_lits(struct work *w, unsigned int n, const uint16_t *enc,
+			 unsigned int *size)
+{
+	const uint8_t *lits = w->u.match.lits;
+	uint16_t *codes = w->u.codes;
+	v16u16 sum = { 0 };
+	unsigned int i;
+
+#pragma GCC unroll 8
+	for (i = 0; i < n; i++)
+		codes[i] = enc[lits[i]];
+	memset(codes + n, 0, 40U * sizeof(*codes));
+	for (i = 0; i < n; i += 16U)
+		sum += *(const v16u16u *)(codes + i) & 15U;
+	for (i = 0; i < TD_LIT_STREAMS; i++)
+		size[i] = ((unsigned int)sum[i] + sum[i + 8U] + 7U) >> 3;
+}
+
+/* writes the sequences to 4 streams, number i to stream i % 4 */
+TD_INLINE void put_seqs(const struct work *w, unsigned int n,
+			uint8_t *const *begin, uint8_t *const *end)
+{
+	struct streams s;
+	unsigned int i;
+
+	start_streams(&s, begin, end);
 	for (i = 0; i < n; i += 8U) {
-		v4u64 n0, n1, v0 = seq_bits(codes + i, w->raw + i, &n0);
-		v4u64 v1 = seq_bits(codes + i + 4U, w->raw + i + 4U, &n1);
+		v4u64 n0, n1, v0 = seq_bits(w->s.out.token + i, w->s.out.raw + i, &n0);
+		v4u64 v1 = seq_bits(w->s.out.token + i + 4U, w->s.out.raw + i + 4U, &n1);
 
 		/* two of a stream at a time, which seldom is too much */
 		if (td_likely(!any_above(n0 + n1, 56))) {
@@ -238,28 +320,22 @@ TD_INLINE void put_seqs(struct work *w, unsigned int n, const uint16_t *enc,
 			put(&s, v1, n1);
 		}
 	}
-	end_streams(&s, w->seq[0], SEQ_SLOT, size);
+	end_streams(&s);
 }
 
 /*
- * Writes the literals to 8 streams, literal i to stream i % 8. First all codes
- * are looked up, and then 5 of each stream are put together at a time, for all
- * of them at once.
+ * Writes the literals to 8 streams, literal i to stream i % 8: 5 of each are
+ * put together at a time, for all of them at once.
  */
-TD_INLINE void put_literals(struct work *w, unsigned int n, const uint16_t *enc,
-			    uint16_t *size)
+TD_INLINE void put_lits(const struct work *w, unsigned int n,
+			uint8_t *const *begin, uint8_t *const *end)
 {
 	struct streams s[2];
-	uint16_t *codes = w->codes;
+	const uint16_t *codes = w->u.codes;
 	unsigned int i, j;
 
-	for (i = 0; i < n; i++)
-		codes[i] = enc[w->lits[i]];
-	/* codes of no bits, to the end of the last round */
-	memset(codes + n, 0, 40U * sizeof(*codes));
-
-	start_streams(&s[0], w->slot[0], LIT_SLOT);
-	start_streams(&s[1], w->slot[4], LIT_SLOT);
+	start_streams(&s[0], begin, end);
+	start_streams(&s[1], begin + 2, end + 2);
 	for (i = 0; i < n; i += 40U) {
 		td_v8 r0 = row(codes + i), r1 = row(codes + i + 8U);
 		td_v8 r2 = row(codes + i + 16U), r3 = row(codes + i + 24U);
@@ -280,36 +356,76 @@ TD_INLINE void put_literals(struct work *w, unsigned int n, const uint16_t *enc,
 				    half(r4, j) << half(n2, j),
 			    half(n4, j));
 	}
-	end_streams(&s[0], w->slot[0], LIT_SLOT, size);
-	end_streams(&s[1], w->slot[4], LIT_SLOT, size + 4);
+	end_streams(&s[0]);
+	end_streams(&s[1]);
 }
 
-/* n bytes, and more where there is room before end; returns the end of the n */
-TD_INLINE uint8_t *append(uint8_t *out, const uint8_t *end, const uint8_t *from,
-			  unsigned int n)
+/*
+ * The same for streams of which some are shorter than 8 bytes: if there are few
+ * codes in slots first, and else, which hardly ever happens, bit by bit.
+ */
+static TD_NOINLINE void put_short(const struct work *w, unsigned int n,
+				  int lits, uint8_t *const *begin,
+				  uint8_t *const *end, const unsigned int *size)
 {
-	unsigned int i;
+	const unsigned int pairs = lits ? TD_PAIRS : TD_SEQ_STREAMS / 2U;
+	uint8_t slot[TD_PAIRS][2U * SHORT_SLOT];
+	uint8_t *from[TD_PAIRS], *to[TD_PAIRS];
+	unsigned int pos[TD_LIT_STREAMS] = { 0 }, i;
 
-	if (td_unlikely((size_t)(end - out) < n + 32U)) {
-		memcpy(out, from, n);
-		return out + n;
+	if (n <= (lits ? SHORT_LITS : SHORT_SEQS)) {
+		for (i = 0; i < pairs; i++) {
+			/* 8 bytes are written even where there are fewer */
+			from[i] = slot[i] + 8;
+			to[i] = slot[i] + sizeof(slot[i]) - 8;
+		}
+		if (lits)
+			put_lits(w, n, from, to);
+		else
+			put_seqs(w, n, from, to);
+		for (i = 0; i < pairs; i++) {
+			memcpy(begin[i], from[i], size[2U * i]);
+			memcpy(end[i] - size[2U * i + 1U],
+			       to[i] - size[2U * i + 1U], size[2U * i + 1U]);
+		}
+		return;
 	}
-	for (i = 0; i < n; i += 32U)
-		memcpy(out + i, from + i, 32);
-	return out + n;
+	for (i = 0; i < n; i++) {
+		unsigned int k = i % (2U * pairs);
+		unsigned int e = lits ? w->u.codes[i] : w->s.out.token[i];
+
+		if (lits) {
+			put_slowly(begin[k / 2U], end[k / 2U], k & 1U, &pos[k],
+				   e >> 4, e & 15U);
+			continue;
+		}
+		put_slowly(begin[k / 2U], end[k / 2U], k & 1U, &pos[k], e >> 5,
+			   e & 31U);
+		put_slowly(begin[k / 2U], end[k / 2U], k & 1U, &pos[k],
+			   w->s.out.raw[i] >> 5, w->s.out.raw[i] & 31U);
+	}
 }
 
-/* a pair of streams to out, with bytes of 0 between them; returns their end */
-TD_INLINE uint8_t *put_pair(uint8_t *out, const uint8_t *end,
-			    const uint8_t *slots, unsigned int slot_size,
-			    const uint16_t *size, unsigned int gap)
+/* is one of n sizes below 8? */
+TD_INLINE int any_short(const unsigned int *size, unsigned int n)
 {
-	out = append(out, end, slots, size[0]);
-	if (td_unlikely(gap)) {
-		memset(out, 0, gap);
-		out += gap;
-	}
-	return append(out, end, slots + 2U * slot_size - size[1], size[1]);
+	unsigned int below = 0, i;
+
+	for (i = 0; i < n; i++)
+		below |= size[i] - 8U;
+	return below >> 31;
+}
+
+/* one of the sizes, see format.h */
+TD_INLINE uint8_t *put_number(uint8_t *p, int v)
+{
+	*p = (uint8_t)v;
+	if (td_likely(v >= -127 && v <= 127))
+		return p + 1;
+	*p = 128;
+	p[1] = (uint8_t)v;
+	p[2] = (uint8_t)((unsigned int)v >> 8);
+	return p + 3;
 }
 
 /* streams can be read up to so many bytes past their ends */
@@ -318,31 +434,36 @@ TD_INLINE uint8_t *put_pair(uint8_t *out, const uint8_t *end,
 size_t tandem_compress(void *mem, const void *page, void *block, size_t cap)
 {
 	struct work *w = mem;
-	const uint8_t *src = page;
+	const uint8_t *lits = w->u.match.lits;
 	uint8_t *dst = block, *out;
-	unsigned int n_lits, n_seqs, lit_set = 0, tok_set = 0, coded = 0, i;
-	unsigned int gap0 = 0, gap1 = 0, gap2 = 0, lit_size, total, n_sizes;
-	unsigned int sizes[1U + TD_PAIRS], wide = 0;
-	uint16_t seq_size[TD_SEQ_STREAMS], size[TD_LIT_STREAMS];
+	unsigned int n_lits, n_seqs, lit_set = TD_LIT_RAW, tok_set, i;
+	unsigned int gap0 = 0, gap1 = 0, gap2 = 0, total, seqs_size, lit_size;
+	unsigned int first_pair, large = 0, n_pairs = 0, pair[TD_PAIRS];
+	uint8_t sizes[16], *p = sizes;
+	int diff[TD_PAIRS];
+	unsigned int seq_size[TD_SEQ_STREAMS], size[TD_LIT_STREAMS];
+	uint8_t *begin[TD_PAIRS], *end[TD_PAIRS];
 	v16u16 cost = { 0 }, cost1 = { 0 };
 	uint16_t cost_out[TD_TOKEN_SETS];
-	const uint16_t *enc;
+	uint32_t h;
 
-	n_seqs = td_match(w->table, src, &w->seqs, w->lits, &n_lits);
+	n_seqs = td_match(w->u.match.table, page, &w->s.match, w->u.match.lits,
+			  &n_lits);
 	if (!n_seqs)
 		return 0;
 
 	for (i = 0; i < n_seqs; i += 8U) {
-		td_v8 token, raw;
+		td_v8 len, off, token, raw;
 
-		td_tokens(widen(w->seqs.ll + i), widen(w->seqs.ml + i),
-			  widen(w->seqs.off + i), &token, &raw);
-		memcpy(w->token + i, &token, 32);
-		memcpy(w->raw + i, &raw, 32);
+		memcpy(&len, w->s.match.len + i, 32);
+		memcpy(&off, w->s.match.off + i, 32);
+		td_tokens(len & 65535U, len >> 16, off, &token, &raw);
+		memcpy(w->s.out.token + i, &token, 32);
+		memcpy(w->s.out.raw + i, &raw, 32);
 	}
 #define COST(x)                                                             \
 	__builtin_convertvector(                                            \
-		*(const v16u8 *)td_tables.token_cost[w->token[x]], v16u16)
+		*(const v16u8 *)td_tables.token_cost[w->s.out.token[x]], v16u16)
 	for (i = 0; i + 1U < n_seqs; i += 2U) {
 		cost += COST(i);
 		cost1 += COST(i + 1U);
@@ -352,66 +473,91 @@ size_t tandem_compress(void *mem, const void *page, void *block, size_t cap)
 #undef COST
 	cost += cost1;
 	memcpy(cost_out, &cost, sizeof(cost_out));
-	smallest(cost_out, TD_TOKEN_SETS, &tok_set);
-
-	enc = td_tables.token_enc[tok_set];
-	put_seqs(w, n_seqs, enc, seq_size);
+	tok_set = smallest(smallest(~0U, cost_out, 0, 1), cost_out + 8, 8, 1) &
+		  255U;
+	code_seqs(w, n_seqs, td_tables.token_enc[tok_set], seq_size);
 
 	lit_size = n_lits;
-	n_sizes = 1;
 	if (n_lits >= TD_CODED_MIN) {
-		unsigned int bits = choose_lit_set(w->lits, n_lits, &lit_set);
+		unsigned int set;
+		unsigned int bits = choose_lit_set(lits, n_lits, &set);
 
 		if (bits / 8U + 8U + TD_PAIRS < n_lits) {
-			coded = 1;
-			enc = td_tables.lit_enc[lit_set];
-			put_literals(w, n_lits, enc, size);
+			lit_set = set;
+			n_pairs = TD_PAIRS;
+			code_lits(w, n_lits, td_tables.lit_enc[set], size);
 			/* so that the first of the last pair ends in time */
 			if (size[7] < 8U)
 				gap2 = 8U - size[7];
-			lit_size = gap2;
-			for (i = 0; i < TD_LIT_STREAMS; i++)
-				lit_size += size[i];
-			for (i = 1; i <= TD_PAIRS; i++)
-				sizes[i] = size[2U * i - 2U] + size[2U * i - 1U];
-			sizes[TD_PAIRS] += gap2;
-			n_sizes += TD_PAIRS;
+			lit_size = 0;
+			for (i = 0; i < TD_PAIRS; i++) {
+				pair[i] = size[2U * i] + size[2U * i + 1U];
+				if (i == TD_PAIRS - 1U)
+					pair[i] += gap2;
+				lit_size += pair[i];
+			}
 		}
 	}
-	if (td_unlikely(4U + n_sizes + seq_size[0] < PAST))
-		gap0 = PAST - 4U - n_sizes - seq_size[0];
+	/* the sizes will take at least 3 bytes or 1 */
+	i = 4U + (n_pairs ? 3U : 1U) + seq_size[0];
+	if (td_unlikely(i < PAST))
+		gap0 = PAST - i;
 	if (td_unlikely(seq_size[3] + lit_size < PAST))
 		gap1 = PAST - seq_size[3] - lit_size;
-	sizes[0] = seq_size[0] + gap0 + seq_size[1];
-	for (i = 0; i < n_sizes; i++)
-		wide |= sizes[i] >> 8;
-	wide = wide != 0U;
-	total = 4U + (n_sizes << wide) + sizes[0] + seq_size[2] + gap1 +
-		seq_size[3] + lit_size;
+	first_pair = seq_size[0] + gap0 + seq_size[1];
+	seqs_size = first_pair + seq_size[2] + gap1 + seq_size[3];
+
+	diff[0] = (int)first_pair - (int)(seqs_size / 2U);
+	if (n_pairs) {
+		p = put_number(p, (int)lit_size -
+				  (int)td_expected(n_lits, lit_set));
+		for (i = 1; i < TD_PAIRS; i++)
+			diff[i] = (int)pair[i - 1U] - (int)(lit_size / 4U);
+		for (i = 0; i < TD_PAIRS; i++)
+			large |= (unsigned int)(diff[i] + 8) >> 4;
+		large = large != 0U;
+	}
+	if (n_pairs && !large) {
+		*p++ = (uint8_t)((diff[0] + 8) | (diff[1] + 8) << 4);
+		*p++ = (uint8_t)((diff[2] + 8) | (diff[3] + 8) << 4);
+	} else {
+		for (i = 0; i < (n_pairs ? TD_PAIRS : 1U); i++)
+			p = put_number(p, diff[i]);
+	}
+	total = 4U + (unsigned int)(p - sizes) + seqs_size + lit_size;
 	if (total >= TD_PAGE || total > cap)
 		return 0;
 
-	{
-		uint32_t h = n_lits | n_seqs << 12 | wide << 22 |
-			     tok_set << 23 |
-			     (coded ? lit_set : TD_LIT_RAW) << 27;
-
-		memcpy(dst, &h, 4);
+	h = n_lits | n_seqs << 12 | large << 22 | tok_set << 23 | lit_set << 27;
+	memcpy(dst, &h, 4);
+	/* the streams that are written over the rest of it have 15 bytes */
+	memcpy(dst + 4, sizes, 16);
+	begin[0] = dst + 4 + (p - sizes);
+	end[0] = begin[1] = begin[0] + first_pair;
+	end[1] = out = dst + total - lit_size;
+	if (td_likely(!any_short(seq_size, TD_SEQ_STREAMS))) {
+		put_seqs(w, n_seqs, begin, end);
+	} else {
+		put_short(w, n_seqs, 0, begin, end, seq_size);
 	}
-	out = dst + 4;
-	for (i = 0; i < n_sizes; i++) {
-		*out++ = (uint8_t)sizes[i];
-		if (wide)
-			*out++ = (uint8_t)(sizes[i] >> 8);
-	}
-	out = put_pair(out, dst + cap, w->seq[0], SEQ_SLOT, seq_size, gap0);
-	out = put_pair(out, dst + cap, w->seq[2], SEQ_SLOT, seq_size + 2, gap1);
-	if (!coded) {
-		append(out, dst + cap, w->lits, n_lits);
+	/* where there are gaps, a pair does not meet */
+	if (td_unlikely(gap0))
+		memset(begin[0] + seq_size[0], 0, gap0);
+	if (td_unlikely(gap1))
+		memset(begin[1] + seq_size[2], 0, gap1);
+	if (lit_set == TD_LIT_RAW) {
+		memcpy(out, lits, n_lits);
 		return total;
 	}
-	for (i = 0; i < TD_LIT_STREAMS; i += 2U)
-		out = put_pair(out, dst + cap, w->slot[i], LIT_SLOT, size + i,
-			       i == 6U ? gap2 : 0U);
+	for (i = 0; i < TD_PAIRS; i++) {
+		begin[i] = out;
+		end[i] = out += pair[i];
+	}
+	if (td_likely(!any_short(size, TD_LIT_STREAMS)))
+		put_lits(w, n_lits, begin, end);
+	else
+		put_short(w, n_lits, 1, begin, end, size);
+	if (td_unlikely(gap2))
+		memset(begin[TD_PAIRS - 1U] + size[6], 0, gap2);
 	return total;
 }

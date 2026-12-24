@@ -19,13 +19,17 @@ static uint32_t rnd(uint32_t n)
 static void make_page(unsigned char *p, uint32_t k)
 {
 	static const char words[] = "the page of memory is in use and so it has a list of names, sizes and flags; ";
+	static const unsigned char few[37] = {
+		1, 8, 9, 10, 24, 25, 41, 42, 43, 44, 45, 46, 64, 65, 66, 67, 71, 72, 73, 137, 138, 140, 141, 175, 176,
+		177, 178, 181, 182, 183, 196, 197, 198, 199, 207, 208, 209
+	};
 	uint32_t i, n, off;
 
 	rnd_state = (k + 1ULL) * 0x9e3779b97f4a7c15ULL;
 	memset(p, 0, 4096);
-	switch (k % 8) {
+	switch (k % 10) {
 	case 0: /* one run after so many other bytes: all literal and match lengths */
-		n = k / 8 % 4096;
+		n = k / 10 % 4096;
 		for (i = 0; i < n; i++)
 			p[i] = (unsigned char)rnd(256);
 		break;
@@ -62,9 +66,25 @@ static void make_page(unsigned char *p, uint32_t k)
 		break;
 	case 6: /* the shortest sequences, as many as there can be */
 		for (i = 0; i < 4096; i++)
-			p[i] = i < 1 + k / 8 % 64 ? (unsigned char)rnd(256) : p[i - 1 - k / 8 % 64];
+			p[i] = i < 1 + k / 10 % 64 ? (unsigned char)rnd(256) : p[i - 1 - k / 10 % 64];
 		for (i = 0; i < 4096; i += 4 + rnd(1 + rnd(8)))
 			p[i] ^= (unsigned char)(rnd(4) ? 1 : rnd(256));
+		break;
+	case 7: /* many sequences of few bits, and then bytes that are not matched */
+		off = 1 + rnd(16);
+		n = 5 + rnd(6);
+		for (i = 0; i < 4096; i++)
+			p[i] = i < off || i > 200 + k / 10 % 512 ? (unsigned char)rnd(256) :
+			       i % n ? p[i - off] : (unsigned char)(p[i - off] + 1);
+		break;
+	case 8: /* every other literal a 0, in one bit, and no pair of the others twice */
+		n = 257 + rnd(250);
+		for (i = 1, off = 0; i < n; i += 2) {
+			off += 1 + i / 2 / 37;
+			p[i] = few[off % 37];
+		}
+		if (rnd(2))
+			memset(p + n, 255, 4096 - n);
 		break;
 	default: /* records with changes */
 		n = 8 * (1 + rnd(40));

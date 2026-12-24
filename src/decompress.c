@@ -45,11 +45,18 @@ TD_INLINE unsigned int taken(uint64_t bits)
  * to start[k + 1] in src. All in one loop: every stream waits for a table load
  * with each literal, and the others fill the time. Whole rounds are decoded, up
  * to 39 bytes more than n. Returns whether the block was long enough.
+ *
+ * A round takes at most ROUND * TD_LIT_BITS bits of a stream, so for the first
+ * rounds, mostly for all of them, it is known that no stream can get too far.
  */
 static TD_NOINLINE int get_streams(const uint8_t *restrict src, size_t size,
 			  uint8_t *restrict out, unsigned int n,
 			  const uint16_t *restrict dec, const size_t *start)
 {
+	/* the least that a stream can go on, for the first or the last one */
+	size_t room = start[1] < size - start[3] ? start[1] : size - start[3];
+	unsigned int sure = room < 8U ? 0U : (unsigned int)
+		((room - 8U) * 8U / (ROUND * TD_LIT_BITS) + 1U);
 	/* a stream's next bit in src, and a backward one's from the end */
 	size_t p0 = start[0] * 8U, p2 = start[1] * 8U, p4 = start[2] * 8U;
 	size_t p6 = start[3] * 8U, p1 = 0, p3 = 0, p5 = 0, p7 = 0;
@@ -63,7 +70,9 @@ static TD_NOINLINE int get_streams(const uint8_t *restrict src, size_t size,
 		uint32_t e;
 		unsigned int i;
 
-		if (td_unlikely(p0 > last || p2 > last || p4 > last ||
+		if (sure) {
+			sure--;
+		} else if (td_unlikely(p0 > last || p2 > last || p4 > last ||
 				p6 > last ||
 				(p1 >> 3) + 8U > start[1] ||
 				(p3 >> 3) + 8U > start[2] ||
@@ -141,14 +150,17 @@ TD_INLINE int is_short(const struct stream *s, const uint8_t *limit,
 	return backward ? s->p < limit : s->p > limit;
 }
 
+/* sequences go through all steps in parts of so many, few pages have more */
+#define PART 256U
+
 /*
  * The work of the decompressor: the literals, and for each sequence its entry
  * of the token table and its bits, which become lengths and offset in place.
  */
 struct work {
 	uint8_t none[32]; /* any bytes, see copy_short() */
-	uint32_t entry[TD_MAX_SEQS + 9U]; /* then ll | ml << 16 */
-	uint32_t bits[TD_MAX_SEQS + 9U]; /* then the offset */
+	uint32_t entry[PART + 8U]; /* then ll | ml << 16 */
+	uint32_t bits[PART + 8U]; /* then the offset */
 	uint8_t lits[TD_PAGE + LIT_PAD];
 };
 _Static_assert(sizeof(struct work) <= TANDEM_DECOMPRESS_MEM, "it fits");
@@ -209,22 +221,19 @@ TD_INLINE int get_one(uint32_t *restrict entry, uint32_t *restrict bits,
 }
 
 /*
- * The entries and bits of n sequences, from the streams between from, mid and
- * to. The 4 streams are read in turn, for each waits for a table load with each
- * sequence.
+ * The entries and bits of the next n sequences, a multiple of 8 but for the
+ * last ones, from the 4 streams at s. They are read in turn, for each waits for
+ * a table load with each sequence.
  */
 static TD_NOINLINE int get_seqs(struct work *restrict w, const uint8_t *src,
-				size_t size, size_t from, size_t mid, size_t to,
+				size_t size, struct stream *restrict s,
 				unsigned int n, const uint32_t *restrict dec)
 {
-	struct stream s0 = { 0, 0, src + from }, s1 = { 0, 0, src + mid };
-	struct stream s2 = { 0, 0, src + mid }, s3 = { 0, 0, src + to };
+	struct stream s0 = s[0], s1 = s[1], s2 = s[2], s3 = s[3];
 	const uint8_t *last = src + size - 8, *first = src + 8;
 	uint32_t *entry = w->entry, *bits = w->bits;
 	unsigned int k;
 
-	if (size < 8U)
-		return 0;
 	for (; n >= 8U; n -= 8U) {
 		if (td_unlikely(is_short(&s0, last, 0) ||
 				is_short(&s1, first, 1) ||
@@ -246,6 +255,10 @@ static TD_NOINLINE int get_seqs(struct work *restrict w, const uint8_t *src,
 		entry += 8;
 		bits += 8;
 	}
+	s[0] = s0;
+	s[1] = s1;
+	s[2] = s2;
+	s[3] = s3;
 	/* not one more: it may need more bytes than there are */
 #define LAST(k, s, limit, backward)                                        \
 	do {                                                               \
@@ -270,18 +283,17 @@ static TD_NOINLINE int get_seqs(struct work *restrict w, const uint8_t *src,
 }
 
 /*
- * From entries and bits to lengths and offsets, 8 at a time. Returns whether
- * they are valid: they fill the page together with the n_lits literals, and no
- * offset goes back past its start. Those that repeat one do not either then, as
- * they are further on. The first one has a literal, for one that repeats
- * nothing repeats an offset of 1.
+ * From n entries and bits to lengths and offsets, 8 at a time. *at is how much
+ * of the page is done before and after them, and *used how many literals.
+ * Returns whether no offset goes back past the start of the page. Those that
+ * repeat one do not either then, as they are further on.
  */
-TD_INLINE int unpack(struct work *w, unsigned int n, unsigned int n_lits,
+TD_INLINE int unpack(struct work *w, unsigned int n, unsigned int *at,
 		     unsigned int *used)
 {
-	td_v8 one = { 1, 1, 1, 1, 1, 1, 1, 1 }, bad = { 0 }, pos = { 0 };
+	td_v8 one = { 1, 1, 1, 1, 1, 1, 1, 1 }, bad = { 0 }, pos = one * *at;
 	td_v8 lits = { 0 };
-	unsigned int i, n_used = 0;
+	unsigned int i;
 
 	/* the last vector is filled up with sequences of nothing */
 	memset(w->entry + n, 0, 32);
@@ -318,12 +330,11 @@ TD_INLINE int unpack(struct work *w, unsigned int n, unsigned int n_lits,
 		memcpy(w->bits + i, &off, 32);
 	}
 	for (i = 0; i < 8U; i++) {
-		n_used += lits[i];
+		*used += lits[i];
 		bad[0] |= bad[i];
 	}
-	*used = n_used;
-	return !bad[0] && n_used <= n_lits && pos[0] + n_lits - n_used == TD_PAGE &&
-	       (w->entry[0] & 0xffffU);
+	*at = pos[0];
+	return !bad[0];
 }
 
 /*
@@ -420,66 +431,24 @@ static TD_NOINLINE void copy_match(uint8_t *d, const uint8_t *end,
 /* up to here in the page, 32 bytes from the start of a match fit after its end */
 #define SAFE (TD_PAGE - 32U)
 
-int tandem_decompress(void *mem, const void *block, size_t size, void *page)
-{
-	struct work *w = mem;
-	const uint8_t *src = block, *lit = w->lits;
-	uint8_t *dst = page, *op = dst, *const end = dst + TD_PAGE;
-	unsigned int n_lits, n_seqs, wide, n_sizes, last = 1, i;
-	unsigned int used, left, n_fast;
-	const uint32_t *dec;
-	size_t first, sizes[1U + TD_PAIRS], start[TD_PAIRS + 1U];
-	uint32_t h;
+/* where the copies are: the page, the literals, and the last offset */
+struct copy {
+	uint8_t *op;
+	const uint8_t *lit;
+	unsigned int last;
+};
 
-	if (size < 4U || size > TD_PAGE)
-		return -1;
-	for (i = 0; i < size; i += 64U)
-		__builtin_prefetch(src + i);
-	h = td_load32(src);
-	n_lits = h & 4095U;
-	n_seqs = h >> 12 & 1023U;
-	wide = h >> 22 & 1U;
-	n_sizes = h >> 27 == TD_LIT_RAW ? 1U : 1U + TD_PAIRS;
-	first = 4U + (n_sizes << wide);
-	if (size < first)
-		return -1;
-	/* the sizes, and from them the start of each pair, back from the end */
-	for (i = 0; i < n_sizes; i++)
-		sizes[i] = wide ? src[4U + 2U * i] | (size_t)src[5U + 2U * i] << 8 :
-				  src[4U + i];
-	dec = td_tables.token_dec[h >> 23 & 15U];
-	/* most of it will be used, and is here once the literals are decoded */
-	for (i = 0; i < 1U << TD_TOKEN_BITS; i += 64U / sizeof(*dec))
-		__builtin_prefetch(dec + i);
-	if (n_sizes > 1U)
-		for (i = 0; i < 1U << TD_LIT_BITS; i += 32U)
-			__builtin_prefetch(td_tables.lit_dec[h >> 27] + i);
-	if (n_sizes > 1U) {
-		start[TD_PAIRS] = size;
-		for (i = TD_PAIRS; i; i--) {
-			if (sizes[i] > start[i] - first)
-				return -1;
-			start[i - 1U] = start[i] - sizes[i];
-		}
-		if (size < 8U || !n_lits ||
-		    !get_streams(src, size, w->lits, n_lits,
-				 td_tables.lit_dec[h >> 27], start))
-			return -1;
-	} else {
-		if (n_lits > size - first)
-			return -1;
-		start[0] = size - n_lits;
-		memcpy(w->lits, src + start[0], n_lits);
-	}
-	if (!n_seqs || sizes[0] > start[0] - first ||
-	    !get_seqs(w, src, size, first, first + sizes[0], start[0], n_seqs,
-		      dec) ||
-	    !unpack(w, n_seqs, n_lits, &used))
-		return -1;
+/* n sequences, up to at in the page, which are known to be valid */
+TD_INLINE void copy_seqs(struct work *restrict w, struct copy *c,
+			 const uint8_t *end, unsigned int n, unsigned int at)
+{
+	const uint8_t *lit = c->lit;
+	unsigned int last = c->last, n_fast, i;
+	uint8_t *op = c->op;
 
 	/* the last sequences, which end where the short copies do not fit */
-	for (i = n_seqs, left = TD_PAGE - (n_lits - used); i && left > SAFE; i--)
-		left -= (w->entry[i - 1U] & 0xffffU) + (w->entry[i - 1U] >> 16);
+	for (i = n; i && at > SAFE; i--)
+		at -= (w->entry[i - 1U] & 0xffffU) + (w->entry[i - 1U] >> 16);
 	n_fast = i;
 
 	for (i = 0; i < n_fast; i++) {
@@ -488,11 +457,11 @@ int tandem_decompress(void *mem, const void *block, size_t size, void *page)
 		uint8_t *d = op + ll;
 
 		last = off ? off : last;
-		memcpy(op, lit, 16);
+		memcpy(op, lit, 32);
 		op = d + ml;
-		/* 16 literals or 32 bytes of match, or more */
-		if (td_unlikely(len & 0xffe0fff0U || last < 8U)) {
-			if (ll > 16U)
+		/* 32 literals or bytes of match, or more */
+		if (td_unlikely(len & 0xffe0ffe0U || last < 8U)) {
+			if (ll > 32U)
 				memcpy(d - ll, lit, ll);
 			copy_match(d, end, ml, last);
 		} else {
@@ -500,7 +469,7 @@ int tandem_decompress(void *mem, const void *block, size_t size, void *page)
 		}
 		lit += ll;
 	}
-	for (; i < n_seqs; i++) {
+	for (; i < n; i++) {
 		uint32_t len = w->entry[i], off = w->bits[i];
 		unsigned int ll = len & 0xffffU, ml = len >> 16;
 
@@ -510,6 +479,110 @@ int tandem_decompress(void *mem, const void *block, size_t size, void *page)
 		lit += ll;
 		op += ll + ml;
 	}
-	memcpy(op, lit, (size_t)(end - op));
+	c->op = op;
+	c->lit = lit;
+	c->last = last;
+}
+
+/* one of the sizes, see format.h; returns whether there can be one at *at */
+TD_INLINE int get_number(const uint8_t *src, size_t size, size_t *at, long *v)
+{
+	if (*at + 3U > size)
+		return 0;
+	*v = (int8_t)src[*at];
+	*at += 1U;
+	if (td_unlikely(*v == -128)) {
+		*v = (int16_t)(src[*at] | src[*at + 1U] << 8);
+		*at += 2U;
+	}
+	return 1;
+}
+
+int tandem_decompress(void *mem, const void *block, size_t size, void *page)
+{
+	struct work *w = mem;
+	const uint8_t *src = block, *end = (uint8_t *)page + TD_PAGE;
+	struct copy c = { page, w->lits, 1 };
+	unsigned int n_lits, n_seqs, set, i, at = 0, used = 0;
+	long lit_size, seqs_size, diff[TD_PAIRS], pair;
+	struct stream s[TD_SEQ_STREAMS];
+	const uint32_t *dec;
+	size_t first = 4, start[TD_PAIRS + 1U];
+	uint32_t h;
+
+	/* the least is the header, a size, and the 15 bytes after them */
+	if (size < 20U || size > TD_PAGE)
+		return -1;
+	/* the sizes need it, and nothing can start before them */
+	__builtin_prefetch(td_tables.lit_mean);
+	for (i = 0; i < size; i += 64U)
+		__builtin_prefetch(src + i);
+	h = td_load32(src);
+	n_lits = h & 4095U;
+	n_seqs = h >> 12 & 1023U;
+	set = h >> 27;
+	dec = td_tables.token_dec[h >> 23 & 15U];
+	/* most of it will be used, and is here once the literals are decoded */
+	for (i = 0; i < 1U << TD_TOKEN_BITS; i += 64U / sizeof(*dec))
+		__builtin_prefetch(dec + i);
+	if (set != TD_LIT_RAW)
+		for (i = 0; i < 1U << TD_LIT_BITS; i += 32U)
+			__builtin_prefetch(td_tables.lit_dec[set] + i);
+
+	lit_size = (long)n_lits;
+	if (set != TD_LIT_RAW) {
+		if (!get_number(src, size, &first, &lit_size))
+			return -1;
+		lit_size += (long)td_expected(n_lits, set);
+	}
+	if (set != TD_LIT_RAW && !(h >> 22 & 1U)) {
+		for (i = 0; i < TD_PAIRS; i++)
+			diff[i] = (long)(src[first + i / 2U] >> i % 2U * 4U &
+					 15U) - 8;
+		first += 2U;
+	} else {
+		for (i = 0; i < (set != TD_LIT_RAW ? TD_PAIRS : 1U); i++)
+			if (!get_number(src, size, &first, &diff[i]))
+				return -1;
+	}
+	seqs_size = (long)size - (long)first - lit_size;
+	if (lit_size < 0 || seqs_size < 0)
+		return -1;
+	start[0] = size - (size_t)lit_size;
+	if (set != TD_LIT_RAW) {
+		for (i = 1; i < TD_PAIRS; i++) {
+			pair = lit_size / 4 + diff[i];
+			if (pair < 0 || (size_t)pair > size - start[i - 1U])
+				return -1;
+			start[i] = start[i - 1U] + (size_t)pair;
+		}
+		start[TD_PAIRS] = size;
+		if (!n_lits || !get_streams(src, size, w->lits, n_lits,
+					    td_tables.lit_dec[set], start))
+			return -1;
+	} else {
+		memcpy(w->lits, src + start[0], n_lits);
+	}
+	pair = seqs_size / 2 + diff[0];
+	if (!n_seqs || pair < 0 || pair > seqs_size)
+		return -1;
+	s[0] = (struct stream){ 0, 0, src + first };
+	s[1] = s[2] = (struct stream){ 0, 0, src + first + pair };
+	s[3] = (struct stream){ 0, 0, src + start[0] };
+	for (i = 0; i < n_seqs; i += PART) {
+		unsigned int n = n_seqs - i < PART ? n_seqs - i : PART;
+
+		if (!get_seqs(w, src, size, s, n, dec) ||
+		    !unpack(w, n, &at, &used) || at > TD_PAGE || used > n_lits)
+			return -1;
+		/* or the first could repeat the offset of 1 */
+		if (!i && !(w->entry[0] & 0xffffU))
+			return -1;
+		copy_seqs(w, &c, end, n, at);
+	}
+	/* the rest of the literals is the end of the page */
+	if (at + n_lits - used != TD_PAGE)
+		return -1;
+	memcpy(c.op, c.lit, TD_PAGE - at);
 	return 0;
 }

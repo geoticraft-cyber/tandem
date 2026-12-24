@@ -63,11 +63,27 @@ TD_INLINE unsigned int td_same(const uint8_t *a, const uint8_t *b,
 	return n;
 }
 
-struct td_seqs { /* and room for whole vectors after the last */
-	uint16_t ll[TD_MAX_SEQS + 9U];
-	uint16_t ml[TD_MAX_SEQS + 9U];
-	uint16_t off[TD_MAX_SEQS + 9U]; /* 0: the one of the last match */
+/* so many sequences, and room for whole vectors after the last */
+#define TD_SEQ_ROOM (TD_MAX_SEQS + 9U)
+
+/* how the matcher leaves them */
+struct td_seqs {
+	struct {
+		uint16_t ll, ml;
+	} len[TD_SEQ_ROOM];
+	uint32_t off[TD_SEQ_ROOM]; /* 0: the one of the last match */
 };
+
+/* returns the number of the next one */
+TD_INLINE unsigned int td_seq(struct td_seqs *__restrict seqs, unsigned int n,
+			      unsigned int ll, unsigned int ml,
+			      unsigned int off)
+{
+	seqs->len[n].ll = (uint16_t)ll;
+	seqs->len[n].ml = (uint16_t)ml;
+	seqs->off[n] = off;
+	return n + 1U;
+}
 
 /* the same for the offset last at pos, with bits of 0 past the page's end */
 TD_INLINE uint32_t td_equal_last(const uint8_t *src, unsigned int pos,
@@ -100,30 +116,25 @@ struct td_matcher {
 	uint8_t *lit;
 };
 
-/* a sequence that is not of one token, or that has more than 16 literals */
+/* a sequence that is not of one token, or that has many literals */
 static TD_NOINLINE unsigned int td_put_long(struct td_seqs *__restrict seqs,
 					    unsigned int n, unsigned int ll,
 					    unsigned int ml, unsigned int off,
 					    uint8_t *lit, const uint8_t *from)
 {
 	memcpy(lit, from, ll);
-	for (; ll > TD_LL_MAX; ll -= TD_LL_MAX) {
-		seqs->ll[n] = TD_LL_MAX;
-		seqs->ml[n] = 0;
-		seqs->off[n++] = 0;
-	}
-	seqs->ll[n] = (uint16_t)ll;
-	seqs->off[n] = (uint16_t)off;
+	for (; ll > TD_LL_MAX; ll -= TD_LL_MAX)
+		n = td_seq(seqs, n, TD_LL_MAX, 0, 0);
 	while (ml > TD_ML_MAX) {
 		/* at least 4 are left for the next one */
 		unsigned int part = ml - 4U < TD_ML_MAX ? ml - 4U : TD_ML_MAX;
 
-		seqs->ml[n++] = (uint16_t)part;
+		n = td_seq(seqs, n, ll, part, off);
 		ml -= part;
-		seqs->ll[n] = 0;
-		seqs->off[n] = 0;
+		ll = 0;
+		off = 0;
 	}
-	seqs->ml[n++] = (uint16_t)ml;
+	n = td_seq(seqs, n, ll, ml, off);
 	return n;
 }
 
@@ -145,7 +156,10 @@ TD_INLINE void td_match_to(struct td_matcher *s, unsigned int end, int fast,
 			   const uint8_t *__restrict src,
 			   struct td_seqs *__restrict seqs)
 {
-	unsigned int pos = s->pos, anchor = s->anchor, last = s->last, n = s->n;
+	unsigned int pos = s->pos, anchor = s->anchor, n = s->n;
+	/* where src would be the last offset further on: one step less to the
+	 * next match, and each of them waits for the one before */
+	uintptr_t moved = (uintptr_t)src - s->last;
 	uint8_t *lit = s->lit;
 
 	while (td_likely(pos < end)) {
@@ -154,9 +168,12 @@ TD_INLINE void td_match_to(struct td_matcher *s, unsigned int end, int fast,
 		uint64_t v;
 
 		if (fast) {
-			same = td_equal32(src + pos, src + pos - last);
+			same = td_equal32(src + pos,
+					  (const uint8_t *)(moved + pos));
 		} else {
-			same = td_equal_last(src, pos, last);
+			same = td_equal_last(src, pos,
+					     (unsigned int)((uintptr_t)src -
+							    moved));
 			none = end - pos < none ? end - pos : none;
 		}
 		run = same & same >> 1;
@@ -199,7 +216,7 @@ TD_INLINE void td_match_to(struct td_matcher *s, unsigned int end, int fast,
 			pos += len;
 			ll -= back;
 			len += back;
-			last = off;
+			moved = (uintptr_t)src - off;
 			goto put;
 		}
 repeat:
@@ -215,16 +232,14 @@ repeat:
 			pos = stop - near + len;
 		} else {
 			pos = stop - near + 32U;
-			pos += td_same(src + pos, src + pos - last,
+			pos += td_same(src + pos, (const uint8_t *)(moved + pos),
 				       TD_PAGE - pos, 0);
 		}
 		len = pos - stop;
 put:
-		if (td_likely(ll <= 16U && len <= TD_ML_MAX)) {
-			memcpy(lit, src + anchor, 16);
-			seqs->ll[n] = (uint16_t)ll;
-			seqs->ml[n] = (uint16_t)len;
-			seqs->off[n++] = (uint16_t)off;
+		if (td_likely(ll <= (fast ? 32U : 16U) && len <= TD_ML_MAX)) {
+			memcpy(lit, src + anchor, fast ? 32U : 16U);
+			n = td_seq(seqs, n, ll, len, off);
 		} else {
 			n = td_put_long(seqs, n, ll, len, off, lit,
 					src + anchor);
@@ -238,7 +253,7 @@ next:;
 	}
 	s->pos = pos;
 	s->anchor = anchor;
-	s->last = last;
+	s->last = (unsigned int)((uintptr_t)src - moved);
 	s->n = n;
 	s->lit = lit;
 }

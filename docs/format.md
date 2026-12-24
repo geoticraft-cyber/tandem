@@ -4,12 +4,27 @@ A block is one page of 4096 bytes. All numbers are little endian. `src/format.h`
 
 | Part | Content |
 |---|---|
-| Header, 4 bytes | From the low bit: literals (12 bits), sequences (10), wide sizes (1), token table (4), literal table (5) |
-| Sizes | Of the first pair of sequence streams, and of the 4 pairs of literal streams if the literals are coded. 1 byte each, or 2 if "wide sizes" is set |
+| Header, 4 bytes | From the low bit: literals (12 bits), sequences (10), large differences (1), token table (4), literal table (5) |
+| Sizes, mostly 1 to 5 bytes | How the sizes of the parts differ from what is expected, see below |
 | Sequences | 2 pairs of streams. The second ends where the literals start |
 | Literals | 4 pairs of streams up to the end of the block, or for literal table 31 the bytes as they are |
 
 A page that would not be smaller than 4096 bytes has no block.
+
+## Sizes
+
+The parts of a page are mostly about as large as one would think, so only the differences are stored. A number is 1 byte
+from -127 to 127, or -128 and then 2 bytes.
+
+1. Only for coded literals: a number, the size of all literals less `literals * mean / 256`. Each literal table has a
+   mean, about 1/32 bits of a literal. Raw literals have the size that the header says. The sequences have the rest of
+   the block.
+2. The size of the first pair of sequence streams, less half of the size of all sequences.
+3. Only for coded literals: the sizes of the first 3 pairs of literal streams, each less a quarter of the size of all
+   literals. The last pair has the rest.
+
+2 and 3 are 4 values. If all are from -8 to 7 they take half a byte each, from the low bits on, plus 8. If not, the header
+says "large differences", and they are numbers. For raw literals, 2 always is a number.
 
 ## Pairs of streams
 
@@ -57,11 +72,19 @@ One of 31 tables of codes with at most 10 bits, for the whole page.
   before it, so 8 streams of literals and then 4 of sequences are read in turn, and the CPU works on all at once.
   The sequence step only stores the table entry and the bits. Turning them into lengths and offsets, and checking
   them, is then done for 8 sequences at a time with AVX2.
-- **Copies** of up to 16 literals and 32 bytes of match have no branch on the length. The parts of a match copy that are not
+- **Copies** of up to 31 literals and 31 bytes of match have no branch on the length. The parts of a match copy that are not
   needed read from a spare buffer, so they never wait for bytes that were only just written.
 - **Compression** compares 32 bytes at the last offset once after each match, which tells where the next match at that
   offset starts and ends. If it starts at most 2 bytes on it is taken without a look at the hash table, and in memory
   most are like that. Tokens are computed for 8 sequences at a time, and streams are written 4 at a time.
+
+## Why it needs little memory
+
+The compressor uses each piece of its memory for more than one step. The codes of the literals go over the hash table and
+over the literals that are already looked up, and tokens and raw bits go over the sequences they come from. The streams are
+written right into the block: their sizes are added up before. The two of a pair write over each other's end where they
+meet, so their last 8 bytes are written again when all are done. The decompressor takes at most 256 sequences through all
+steps at a time.
 
 ## Tables
 
